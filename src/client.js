@@ -814,7 +814,7 @@ button.loom-role-summary:hover { background: var(--dsw-alias-bg-multi-select, rg
         }
         return levels.get(name)
       }
-      const available = new Set(skills.map(skill => skill.name))
+      const available = new Set(skills.filter(skill => !skill.retired && (skill.availability === undefined || skill.availability === 'available')).map(skill => skill.name))
       const red = members.filter(name => !available.has(name))
       const blocked = new Map(red.map(name => [name, [name]]))
       const gray = []
@@ -2103,7 +2103,7 @@ button.loom-role-summary:hover { background: var(--dsw-alias-bg-multi-select, rg
                         : shownPlan && skillMembership === 'excluded' ? t('没有未纳入的技能', 'No excluded skills') : t('没有可用技能', 'No available skills'))
                   : filtered.map(skill => {
                 const member = members.has(skill.name)
-                const stateColor = (shownPlan?.red ?? []).includes(skill.name) ? COLORS.red
+                const stateColor = (shownPlan?.red ?? []).includes(skill.name) || (!skill.retired && skill.availability === 'missing') ? COLORS.red
                   : (shownPlan?.gray ?? []).some(row => row.name === skill.name) ? COLORS.gray
                     : member ? COLORS.runtime : COLORS.member
                 return h('div', {
@@ -2131,7 +2131,7 @@ button.loom-role-summary:hover { background: var(--dsw-alias-bg-multi-select, rg
                   skill.retired && h('span', { key: 'retired', className: 'loom-card-info' }, t('已退役', 'Retired')),
                   skill.availability && skill.availability !== 'available' && h('span', { key: 'availability', className: 'loom-card-info' },
                     skill.availability === 'unknown' ? t('目录状态未知', 'Catalog unknown') : skill.availability === 'missing' ? t('已知文件缺失', 'Known file missing') : t('当前目录不可解析', 'Unresolved in catalog')),
-                  h('button', {
+                  !skill.protected && (skill.retired || skill.availability === 'missing') && h('button', {
                     key: 'retirement', type: 'button', className: 'loom-option',
                     'aria-label': (skill.retired ? t('恢复技能 ', 'Restore skill ') : t('检查退役 ', 'Inspect retirement ')) + skill.name,
                     onPointerDown: event => event.stopPropagation(),
@@ -2170,7 +2170,7 @@ button.loom-role-summary:hover { background: var(--dsw-alias-bg-multi-select, rg
         return () => ref.current?.close()
       }, [])
       const skill = snapshot?.skill
-      const blocked = !skill || skill.protected || (!skill.retired && (skill.references.length > 0 || skill.availability === 'unknown'))
+      const blocked = !skill || skill.protected || (!skill.retired && (skill.references.length > 0 || skill.availability !== 'missing'))
       const change = async () => {
         if (pending || blocked) return
         setPending(true)
@@ -2188,9 +2188,11 @@ button.loom-role-summary:hover { background: var(--dsw-alias-bg-multi-select, rg
         onCancel: event => { event.preventDefault(); if (!pending) onClose() },
       }, [
         h('h2', { key: 'title', style: styles.h2 }, name),
-        h('p', { key: 'scope' }, t('仅影响 Loom。不会删除 SKILL.md、卸载提供者或修改 DSH 与其他应用。退役后可从技能列表恢复；恢复不保证缺失技能重新可用。', 'Loom only: no SKILL.md deletion, provider uninstall or DSH/other-app changes. Restore from the skill list; restoration does not make a missing skill available.')),
+        h('p', { key: 'scope' }, t('退役仅用于已主动移除的缺失技能，不会删除文件或卸载插件。如果是误删，请先恢复文件。', 'Retire only a missing skill you intentionally removed. This does not delete files or uninstall providers. If removal was accidental, restore the file instead.')),
         skill && h('p', { key: 'state' }, (skill.retired ? t('已退役', 'Retired') : t('未退役', 'Not retired')) + ' · ' +
           (skill.availability === 'available' ? t('目录可用', 'Available in catalog') : skill.availability === 'unknown' ? t('目录状态未知', 'Catalog unknown') : skill.availability === 'missing' ? t('已知文件缺失', 'Known file missing') : t('当前目录不可解析', 'Unresolved in catalog'))),
+        skill && !skill.retired && skill.availability !== 'missing' && h('p', { key: 'not-missing' },
+          t('仅确认文件缺失的技能可以退役。', 'Only skills with verified missing files can be retired.')),
         skill?.protected && h('p', { key: 'protected' }, t('内置管理技能不可退役。', 'Built-in management skills cannot be retired.')),
         !!skill?.references.length && h('div', { key: 'refs' }, [
           h('p', { key: 'instruction' }, t('以下已保存引用阻止退役。请到对应图显式清理依赖并保存；仅修改草稿不算清理。', 'These saved references block retirement. Explicitly clean dependencies in each graph and save; draft edits do not count.')),

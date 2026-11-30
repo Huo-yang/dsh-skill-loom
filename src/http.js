@@ -246,7 +246,7 @@ export function createResource({ store, catalog, exists, mutate, sessions, histo
             // Only used to hand the file to the sidebar's viewer; the page never
             // reads it and no write path accepts it back.
             path: skill.path,
-            retired: skill.retired, availability: skill.availability,
+            retired: skill.retired, availability: skill.availability, protected: skill.protected,
           })),
         })
       }

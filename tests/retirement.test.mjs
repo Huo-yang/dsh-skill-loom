@@ -16,7 +16,9 @@ async function setup(t) {
   const directory = await mkdtemp(join(tmpdir(), 'loom-retirement-'))
   t.after(() => rm(directory, { recursive: true, force: true }))
   const skillFile = join(directory, 'SKILL.md'); await writeFile(skillFile, 'Synthetic skill bytes\n')
-  let repo = new Map([['a', { name: 'a', path: skillFile }], ['b', { name: 'b', description: 'dependency' }]])
+  const dependencyFile = join(directory, 'dependency', 'SKILL.md')
+  await mkdir(join(directory, 'dependency')); await writeFile(dependencyFile, 'Synthetic dependency\n')
+  let repo = new Map([['a', { name: 'a', path: skillFile }], ['b', { name: 'b', description: 'dependency', path: dependencyFile }]])
   let unavailable = false
   const catalog = async () => { if (unavailable) throw new Error('offline'); return repo }
   const make = () => {
@@ -26,7 +28,7 @@ async function setup(t) {
     const api = createRoleGraphApi({ store: roles, listSkills: async () => [...(await catalog()).values()], exists: () => false })
     return { roles, familyStore, service, families, api }
   }
-  return { directory, skillFile, make, ...make(), catalog, setRepo: value => { repo = value }, setUnavailable: value => { unavailable = value } }
+  return { directory, skillFile, dependencyFile, make, ...make(), catalog, async removeDependency() { repo.delete('b'); await rm(dependencyFile) }, setRepo: value => { repo = value }, setUnavailable: value => { unavailable = value } }
 }
 async function action(service, name, action = 'retire', revision) {
   return service.handle({ action, name, confirm: true, revision: revision ?? (await service.list()).revision })
@@ -68,18 +70,23 @@ test('draft cleanup does not count; saved cleanup retains vanished names across 
   await f.api.handle({ action: 'set_graph', role: id, members: [], edges: [], preview: true }, { source: 'human', expectedRevision: saved.revision })
   await assert.rejects(action(f.service, 'b'), { code: 'SKILL_REFERENCED' })
   await f.api.handle({ action: 'set_graph', role: id, members: [], edges: [] }, { source: 'human', expectedRevision: saved.revision })
+  await f.removeDependency()
   const restarted = f.make()
   await action(restarted.service, 'b')
   assert.equal((await f.make().service.handle({ action: 'inspect', name: 'b' })).skill.retired, true)
   await action(f.make().service, 'b', 'restore')
   const restored = (await f.service.handle({ action: 'inspect', name: 'b' })).skill
-  assert.equal(restored.retired, false); assert.equal(restored.availability, 'unresolved')
+  assert.equal(restored.retired, false); assert.equal(restored.availability, 'missing')
 })
 
 test('retirement is name-based, survives directory reappearance and leaves provider bytes unchanged', async t => {
   const f = await setup(t)
+  await f.service.list()
+  f.setRepo(new Map())
+  await rm(f.skillFile)
   await action(f.service, 'a')
-  f.setRepo(new Map([['a', { name: 'a', source: 'other scope', path: '/synthetic/another-copy' }]]))
+  await writeFile(f.skillFile, 'Synthetic skill bytes\n')
+  f.setRepo(new Map([['a', { name: 'a', source: 'other scope', path: f.skillFile }]]))
   const info = (await f.make().service.handle({ action: 'inspect', name: 'a' })).skill
   assert.equal(info.retired, true); assert.equal(info.availability, 'available')
   assert.equal(await readFile(f.skillFile, 'utf8'), 'Synthetic skill bytes\n')
@@ -96,6 +103,7 @@ test('old snapshots, concurrent writers and old graph saves cannot violate retir
   await assert.rejects(action(other.service, 'b', 'retire', revision), { code: 'RETIREMENT_STALE' })
   const current = await f.roles.read(id)
   await f.roles.save(graph({ members: [], edges: [] }), { expectedRevision: current.revision })
+  await f.removeDependency()
   const r = (await f.service.list()).revision
   const outcomes = await Promise.allSettled([action(f.service, 'b', 'retire', r), other.roles.save(graph(), { expectedRevision: current.revision + 1 })])
   assert.equal(outcomes.filter(x => x.status === 'fulfilled').length, 1)
@@ -140,6 +148,7 @@ test('HTTP and model action handler share reference checks and confirmation revi
   const rejection = await post(input);assert.equal(rejection.status, 400);assert.equal((await rejection.json()).code, 'SKILL_REFERENCED')
   await f.roles.save(graph({ members: [], edges: [] }), { expectedRevision: saved.revision })
   assert.equal((await (await post(input)).json()).code, 'RETIREMENT_STALE')
+  await f.removeDependency()
   const fresh = await f.service.list();assert.equal((await post({ ...input, revision: fresh.revision })).status, 200)
 })
 
@@ -147,6 +156,7 @@ test('undo/redo rejection does not consume history, nor allow duplicate/import-l
   const f = await setup(t), history = createHistory()
   const old = await f.roles.save(graph()), clean = await f.roles.save(graph({ members: [], edges: [] }), { expectedRevision: old.revision })
   history.record(id, old)
+  await f.removeDependency()
   await action(f.service, 'b')
   const restore = async direction => {
     const current = await f.roles.read(id), target = history.peek(id, direction)
@@ -163,7 +173,7 @@ test('undo/redo rejection does not consume history, nor allow duplicate/import-l
   await assert.rejects(f.roles.save({ ...old, id: '9b4d4e21-8a77-4e21-9c33-2d7f6a1b8e02', name: 'Copy' }), { code: 'SKILL_RETIRED' })
 })
 
- test('A → B explicit removal preview and commit agree, and preview alone cannot unblock retirement', async t => {
+test('A → B explicit removal preview and commit agree, and preview alone cannot unblock retirement', async t => {
   const f = await setup(t)
   await f.roles.save(graph({ members: ['a', 'b'], edges: [{ from: 'a', to: 'b', why: 'requires' }], conflicts: [['b', 'c']] }))
   const proposed = (await f.service.handle({ action: 'propose', name: 'b' })).proposal[0]
@@ -174,6 +184,7 @@ test('undo/redo rejection does not consume history, nor allow duplicate/import-l
   await assert.rejects(action(f.service, 'b'), { code: 'SKILL_REFERENCED' })
   const saved = (await f.api.handle({ action: 'remove_members', role: id, remove: ['b'] })).result.role
   for (const key of ['members', 'edges', 'conflicts']) assert.deepEqual(saved[key], preview.draft[key])
+  await f.removeDependency()
   await action(f.service, 'b')
   assert.equal((await f.service.handle({ action: 'inspect', name: 'b' })).skill.retired, true)
 })
@@ -260,4 +271,41 @@ test('partial template deletion also retains a blocking transaction marker', asy
   await assert.rejects(store.remove(id, { expectedRevision: saved.revision }), { code: 'RETIREMENT_UNCERTAIN' })
   await assert.rejects(service.list(), { code: 'RETIREMENT_UNCERTAIN' })
   await assert.rejects(store.readAll(), { code: 'RETIREMENT_UNCERTAIN' })
+})
+
+test('retire rejects available, unresolved and relative-path skills, and rechecks files after preview', async t => {
+  const f = await setup(t)
+  const original = await f.service.handle({ action: 'inspect', name: 'a' })
+  await assert.rejects(action(f.service, 'a', 'retire', original.revision), { code: 'SKILL_NOT_MISSING', details: { availability: 'available' } })
+  f.setRepo(new Map([['virtual', { name: 'virtual' }], ['relative', { path: 'relative/SKILL.md' }]]))
+  await f.service.list()
+  f.setRepo(new Map())
+  for (const name of ['a', 'virtual', 'relative']) {
+    await assert.rejects(action(f.service, name), { code: 'SKILL_NOT_MISSING', details: { availability: 'unresolved' } })
+  }
+  await rm(f.skillFile)
+  const preview = await f.service.handle({ action: 'inspect', name: 'a' })
+  assert.equal(preview.skill.availability, 'missing')
+  await writeFile(f.skillFile, 'Restored after preview\n')
+  await assert.rejects(action(f.service, 'a', 'retire', preview.revision), { code: 'SKILL_NOT_MISSING' })
+  assert.equal(await readFile(f.skillFile, 'utf8'), 'Restored after preview\n')
+  await rm(f.skillFile)
+  f.setRepo(new Map([['a', { source: 'virtual replacement' }]]))
+  await assert.rejects(action(f.service, 'a', 'retire', preview.revision), { code: 'SKILL_NOT_MISSING', details: { availability: 'available' } })
+  assert.ok(!(await readdir(f.directory)).includes('skill-retirement.json'))
+})
+
+test('a still present same-name file blocks retirement even after the other anchor and last reference disappear', async t => {
+  const f = await setup(t)
+  await f.roles.save(graph())
+  const other = join(f.directory, 'other.md')
+  await writeFile(other, 'Same-named synthetic skill\n')
+  f.setRepo(new Map([['a', { name: 'a', path: other }]]))
+  await f.roles.save(graph({ members: [], edges: [] }))
+  f.setRepo(new Map())
+  await rm(f.skillFile)
+  const restarted = f.make()
+  await assert.rejects(action(restarted.service, 'a'), { code: 'SKILL_NOT_MISSING', details: { availability: 'unresolved' } })
+  await rm(other)
+  assert.equal((await action(restarted.service, 'a')).changed, true)
 })

@@ -1,5 +1,11 @@
 # 更新记录 / Changelog
 
+## 0.1.6
+
+- 退役仅用于主动移除后已确认文件缺失、且无已保存引用的技能。正常技能不显示退役；未解析或目录发现不完整不允许退役。
+- Agent 可以针对已获授权的旧技能预览、保存依赖清理并重新检查后退役，无需手动点 Web。保留缺失提示、最后一个引用移除后的记录和现有退役标记。
+- Restrict retirement to verified missing files with no saved references. Web and Agent share the checks and recheck on commit; existing retirement markers remain restorable.
+
 ## 0.1.5
 
 - 待处理标记保留图和元数据原字节，补充离线保守回滚流程及“最后一个缺失引用”的插件重启／Web／工具回归。

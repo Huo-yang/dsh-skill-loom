@@ -109,11 +109,32 @@ export function apply(ctx, config = {}) {
   const families = createFamilyLibrary(familyStore, store)
   const retirement = createRetirement({ directory: rolesDir,
     stores: [{ kind: 'role', store }, { kind: 'family', store: familyStore }], builtins: PRESETS,
-    catalog: async () => {
-      let incomplete = false
-      const repo = await buildCatalog({ list: options => ctx.skills.list(options), agents: ctx.agents.list(), onError: () => { incomplete = true } })
-      if (incomplete) throw new Error('Incomplete skill catalog')
-      return repo
+    catalog: async caller => {
+      const repo = new Map()
+      let complete = true
+      const collect = async options => {
+        try {
+          const snapshot = await ctx.skills.snapshot(options)
+          if (snapshot.complete !== true) complete = false
+          for (const skill of snapshot.skills) {
+            const first = repo.get(skill.name)
+            if (!first) repo.set(skill.name, skill)
+            else if (typeof skill.path === 'string' && skill.path !== first.path && !first.paths?.includes(skill.path)) {
+              repo.set(skill.name, { ...first, paths: [...(first.paths ?? []), skill.path] })
+            }
+          }
+        } catch { complete = false }
+      }
+      await collect({})
+      const agents = new Set(ctx.agents.list())
+      if (caller !== undefined) agents.add(caller)
+      for (const scope of agents) {
+        try {
+          const cwd = scope.session && ctx.workingDirectory.get(scope.session)
+          await collect(cwd === undefined ? { scope } : { scope, cwd })
+        } catch { complete = false }
+      }
+      return { repo, complete }
     },
   })
   for (const entry of BUNDLED_SKILLS) {
@@ -447,15 +468,15 @@ export function apply(ctx, config = {}) {
   }
   ctx.tools.register(defineTool({
     name: 'skill_retirement',
-    description: 'Inspect Loom skill status/references, propose manual graph cleanup, or explicitly retire/restore a skill in Loom only. Never deletes provider files. Saved references block retirement; restore before referencing again.',
+    description: 'Inspect skill availability/references and propose graph cleanup. Retire only a verified missing skill with no saved references after user authorization; restore an existing retirement marker. Loom only; never deletes provider files.',
     parameters: {
       action: { type: 'string', required: true, description: 'help | list | inspect | propose | retire | restore. First four are read-only.' },
       name: { type: 'string', description: 'Exact observed skill name, shared across same-name providers/scopes.' },
       revision: { type: 'string', description: 'Latest snapshot revision from list/inspect; required for retire/restore.' },
-      confirm: { type: 'boolean', description: 'True only after the user explicitly requests this retirement/restoration.' },
+      confirm: { type: 'boolean', description: 'True only after the user authorizes retirement or restoration of this exact skill.' },
     },
     output: graphToolsOutput,
-    execute: input => serialize(() => retirement.handle(input)),
+    execute: (input, { agent } = {}) => serialize(() => retirement.handle(input, { agent })),
   }))
   ctx.tools.register(defineTool({
     name: 'role_family',

@@ -1,6 +1,6 @@
 /** Loom-only retirement. Never deletes or modifies provider skill files. */
 import { mkdir, readFile, readdir, rename, rm, writeFile, stat } from 'node:fs/promises'
-import { join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
 import { RoleGraphError, removeMembers } from './api.js'
 import { referencedNames, validateRoleId } from './graph.js'
@@ -11,6 +11,13 @@ const fail = (code, message, details) => { throw new RoleGraphError(code, messag
 const namesOf = graph => [...referencedNames(graph)]
 const metadata = skill => Object.fromEntries(['name', 'description', 'source', 'provider', 'path']
   .filter(key => typeof skill?.[key] === 'string').map(key => [key, skill[key]]))
+const pathsOf = skill => [...(Array.isArray(skill?.paths) ? skill.paths : []), skill?.path]
+  .filter(path => typeof path === 'string' && isAbsolute(path))
+function remember(all, name, skill) {
+  const previous = all.get(name)
+  const paths = [...new Set([...pathsOf(previous), ...pathsOf(skill)])]
+  all.set(name, { ...previous, ...metadata(skill), name, ...(paths.length ? { paths } : {}) })
+}
 
 export function createRetirement({ directory, stores, builtins = [], catalog }) {
   const file = join(directory, 'skill-retirement.json')
@@ -97,20 +104,21 @@ export function createRetirement({ directory, stores, builtins = [], catalog }) 
     try { await writeFile(temp, JSON.stringify(data, null, 2) + '\n', { mode: 0o600 }); await rename(temp, file) }
     finally { await rm(temp, { force: true }) }
   }
-  async function available() {
+  async function available(agent) {
     try {
-      const repo = await catalog()
-      for (const [name, skill] of repo) observed.set(name, metadata({ ...skill, name }))
-      return { repo, complete: true }
+      const result = await catalog(agent)
+      const { repo, complete } = result instanceof Map ? { repo: result, complete: true } : result
+      for (const [name, skill] of repo) remember(observed, name, skill)
+      return { repo, complete }
     } catch { return { repo: new Map(), complete: false } }
   }
   function known(data, groups, repo) {
     const all = new Map(Object.entries(data.known))
-    for (const [name, skill] of observed) all.set(name, skill)
     for (const { graph } of groups) for (const name of namesOf(graph)) {
-      if (!all.has(name)) all.set(name, { name, ...metadata(graph.anchors?.[name]) })
+      remember(all, name, graph.anchors?.[name])
     }
-    for (const [name, skill] of repo) all.set(name, metadata({ ...skill, name }))
+    for (const [name, skill] of observed) remember(all, name, skill)
+    for (const [name, skill] of repo) remember(all, name, skill)
     return all
   }
   function references(groups, name) {
@@ -132,30 +140,35 @@ export function createRetirement({ directory, stores, builtins = [], catalog }) 
     })
   }
   async function availability(name, skill, repo, complete) {
-    if (!complete) return 'unknown'
     if (repo.has(name)) return 'available'
-    if (!skill.path) return 'unresolved'
-    try { await stat(skill.path); return 'unresolved' }
-    catch (error) { return error.code === 'ENOENT' || error.code === 'ENOTDIR' ? 'missing' : 'unknown' }
+    if (!complete) return 'unknown'
+    const paths = [...new Set(pathsOf(skill))]
+    if (paths.length === 0) return 'unresolved'
+    for (const path of paths) {
+      try { await stat(path); return 'unresolved' }
+      catch (error) { if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') return 'unknown' }
+    }
+    return 'missing'
   }
-  async function list() {
+  async function list(agent) {
     const { data, groups, revision } = await snapshot()
-    const { repo, complete } = await available()
+    const { repo, complete } = await available(agent)
     return { revision, scope: 'Loom only; provider files and other applications are unchanged.', skills: await Promise.all([...known(data, groups, repo)].map(async ([name, skill]) => ({
-      ...skill, name, retired: Object.hasOwn(data.retired, name),
+      ...metadata(skill), name, retired: Object.hasOwn(data.retired, name),
       availability: await availability(name, skill, repo, complete),
       protected: protectedNames.has(name), references: references(groups, name),
     }))) }
   }
-  async function handle(input = {}) {
+  async function handle(input = {}, { agent } = {}) {
     if (input.action === 'help') return { actions: ['help', 'list', 'inspect', 'propose', 'retire', 'restore'],
       notes: ['Read/list/inspect/propose never write. Propose only suggests cleanup; it does not edit graphs.',
-        'retire/restore require an explicit user request, confirm=true and the latest revision from list/inspect.',
+        'Only retire a known, verified missing skill the user has authorized cleaning up. Missing does not establish intent; do not retire an available or unresolved skill.',
+        'retire/restore require user authorization, confirm=true and the latest revision from list/inspect.',
         'Clean references explicitly in each named graph and save first. Restore before reintroducing a retired name.',
         'Retirement is name-based across all same-name providers in Loom only. Directory reappearance does not restore it.',
         'The two built-in management skills cannot be retired. Unknown names are rejected.'] }
     if (['list', 'inspect', 'propose'].includes(input.action)) {
-      const result = await list()
+      const result = await list(agent)
       if (input.action === 'list') return result
       const skill = result.skills.find(s => s.name === input.name)
       if (!skill) fail('SKILL_UNKNOWN', 'This skill name has not been observed or referenced.')
@@ -175,15 +188,19 @@ export function createRetirement({ directory, stores, builtins = [], catalog }) 
     return withLock(async () => {
       const { data, groups, revision } = await snapshot()
       if (revision !== input.revision) fail('RETIREMENT_STALE', 'Saved graphs or retirement state changed; inspect again.')
-      const { repo, complete } = await available()
+      const { repo, complete } = await available(agent)
       const all = known(data, groups, repo)
       if (!all.has(input.name)) fail('SKILL_UNKNOWN', 'Unknown name; nothing was recorded.')
       if (protectedNames.has(input.name)) fail('SKILL_PROTECTED', 'Built-in Loom management skills cannot be retired.')
       const refs = references(groups, input.name)
       if (input.action === 'retire' && refs.length) fail('SKILL_REFERENCED', 'Clean and save the named graphs before retiring this skill.', { references: refs })
-      if (input.action === 'retire' && await availability(input.name, all.get(input.name), repo, complete) === 'unknown') fail('RETIREMENT_UNCERTAIN', 'The catalog could not be verified; retry after it is available.')
-      if (input.action === 'retire' && Object.hasOwn(data.retired, input.name)
-        || input.action === 'restore' && !Object.hasOwn(data.retired, input.name)) return { changed: false }
+      const retired = Object.hasOwn(data.retired, input.name)
+      if (input.action === 'retire' ? retired : !retired) return { changed: false }
+      if (input.action === 'retire') {
+        const status = await availability(input.name, all.get(input.name), repo, complete)
+        if (status === 'unknown') fail('RETIREMENT_UNCERTAIN', 'Skill discovery or file status could not be verified; no changes made.')
+        if (status !== 'missing') fail('SKILL_NOT_MISSING', 'Only a skill with verified missing files can be retired.', { availability: status })
+      }
       data.known = Object.fromEntries(all)
       if (input.action === 'retire') Object.defineProperty(data.retired, input.name, { value: true, enumerable: true, configurable: true, writable: true })
       else delete data.retired[input.name]

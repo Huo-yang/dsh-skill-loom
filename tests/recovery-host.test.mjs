@@ -27,7 +27,7 @@ test('last missing reference: partial failure, plugin restart, Web/tool refusal,
     let web
     apply({
       tools: { register: tool => tools.set(tool.name, tool) },
-      skills: { list: async () => catalog, register: () => () => {}, get: () => undefined },
+      skills: { list: async () => catalog, snapshot: () => ({ skills: catalog, complete: true }), register: () => () => {}, get: () => undefined },
       agents: { list: () => [] }, systemPrompt: {}, workingDirectory: { ensure: () => directory },
       on: () => () => {}, effect: fn => { const dispose = fn(); if (typeof dispose === 'function') cleanups.push(dispose) },
       inject: (_services, fn) => fn({ effect: fn => fn(), webServer: { register: route => { web = route.handler } } }),

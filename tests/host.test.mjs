@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, mkdir, rm, readFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, rm, readFile, writeFile } from 'node:fs/promises'
 import * as module from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -32,8 +32,10 @@ test('live edits refresh the bound agent and an unsuccessful bind preserves its 
   let failPreparation = false
   let rejectShadow = false
   const catalog = [skill]
+  let catalogComplete = true
   const skills = {
     list: () => catalog,
+    snapshot: () => ({ skills: catalog, complete: catalogComplete }),
     get: () => skill,
     register(definition) {
       if (definition.invocation?.modelInvocable !== false) {
@@ -63,6 +65,7 @@ test('live edits refresh the bound agent and an unsuccessful bind preserves its 
     skills,
     systemPrompt,
     workingDirectory: {
+      get: () => rolesDir,
       ensure: () => {
         if (failPreparation) throw new Error('working directory unavailable')
         return rolesDir
@@ -188,13 +191,25 @@ test('live edits refresh the bound agent and an unsuccessful bind preserves its 
   })
 
   await t.test('tool and HTTP retirement reject saved references and do not consume rejected undo/redo', async () => {
-    catalog.push({ name: 'retirement-test', description: 'Synthetic retirement target' })
+    const path = join(rolesDir, 'fixture-SKILL.md')
+    await writeFile(path, 'Synthetic retirement target\n')
+    catalog.push({ name: 'retirement-test', description: 'Synthetic retirement target', path })
     const lifecycle = args => tools.get('skill_retirement').execute(args)
     const role = (await run({ action: 'create', name: 'Retirement history', add: ['retirement-test'] })).result.role
+    assert.equal((await lifecycle({ action: 'inspect', name: 'retirement-test' })).skill.availability, 'available')
+    catalog.splice(catalog.findIndex(skill => skill.name === 'retirement-test'), 1)
+    await rm(path)
     const before = await lifecycle({ action: 'inspect', name: 'retirement-test' })
+    assert.equal(before.skill.availability, 'missing')
     assert.equal((await post('/skills', { action: 'retire', name: 'retirement-test', confirm: true, revision: before.revision }, 400)).code, 'SKILL_REFERENCED')
     await assert.rejects(lifecycle({ action: 'retire', name: 'retirement-test', confirm: true, revision: before.revision }), { code: 'SKILL_REFERENCED' })
     const clean = (await run({ action: 'remove_members', role: role.id, remove: ['retirement-test'] })).result.role
+    catalogComplete = false
+    const unavailable = await request('/skills')
+    assert.equal(unavailable.skills.find(skill => skill.name === 'retirement-test').availability, 'unknown')
+    assert.equal((await post('/skills', { action: 'retire', name: 'retirement-test', confirm: true, revision: unavailable.revision }, 400)).code, 'RETIREMENT_UNCERTAIN')
+    assert.equal(unavailable.skills.find(skill => skill.name === 'review').availability, 'available')
+    catalogComplete = true
     const state = await request('/skills')
     await lifecycle({ action: 'retire', name: 'retirement-test', confirm: true, revision: state.revision })
     const route = '/roles/' + role.id
@@ -217,6 +232,42 @@ test('live edits refresh the bound agent and an unsuccessful bind preserves its 
     await post(route + '/history', { action: 'redo', expectedRevision: cleanUndo.role.revision }, 400)
     assert.deepEqual((await request(route)).history, cleanUndo.history)
 
+  })
+
+  await t.test('Agent previews and saves both role and family cleanup before retiring an intentionally removed skill', async () => {
+    const name = 'old-iteration-skill'
+    const path = join(rolesDir, 'old-iteration-SKILL.md')
+    await writeFile(path, 'Synthetic old revision\n')
+    catalog.push({ name, path })
+    const lifecycle = args => tools.get('skill_retirement').execute(args, { agent })
+    const familyTool = args => tools.get('role_family').execute(args, { agent })
+    const role = (await run({ action: 'create', name: 'Iteration role', add: ['review', name] })).result.role
+    const family = (await familyTool({ action: 'create', name: 'Iteration family', members: ['review', name],
+      edges: [{ from: 'review', to: name, why: 'Old workflow dependency' }] })).family
+    catalog.splice(catalog.findIndex(skill => skill.name === name), 1)
+    await rm(path)
+    const preview = await lifecycle({ action: 'propose', name })
+    assert.equal(preview.skill.availability, 'missing')
+    assert.equal(preview.skill.retired, false)
+    assert.equal(preview.proposal.length, 2)
+    const roleEdit = preview.proposal.find(row => row.kind === 'role')
+    const familyEdit = preview.proposal.find(row => row.kind === 'family')
+    assert.equal(familyEdit.removedEdges[0].to, name)
+    const retire = revision => lifecycle({ action: 'retire', name, revision, confirm: true })
+    await assert.rejects(retire(preview.revision), { code: 'SKILL_REFERENCED' })
+    await run({ action: 'remove_members', role: role.id, remove: [name], expectedRevision: roleEdit.expectedRevision })
+    const stillReferenced = await lifecycle({ action: 'inspect', name })
+    assert.deepEqual(stillReferenced.skill.references.map(row => row.id), [family.id])
+    await assert.rejects(retire(stillReferenced.revision), { code: 'SKILL_REFERENCED' })
+    await familyTool({ action: 'update', family: family.id, revision: familyEdit.expectedRevision,
+      members: familyEdit.draft.members, edges: familyEdit.draft.edges })
+    await assert.rejects(retire(preview.revision), { code: 'RETIREMENT_STALE' })
+    const fresh = await lifecycle({ action: 'inspect', name })
+    assert.equal(fresh.skill.availability, 'missing')
+    assert.deepEqual(fresh.skill.references, [])
+    assert.equal((await retire(fresh.revision)).retired, true)
+    assert.equal((await request('/skills')).skills.find(skill => skill.name === name).retired, true)
+    assert.deepEqual((await familyTool({ action: 'show', family: family.id })).family.members, ['review'])
   })
 
   await t.test('registered family delete requires an exact ID, explicit confirmation and caller revision', async t => {
