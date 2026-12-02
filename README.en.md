@@ -44,7 +44,7 @@ Restart DSH Web if it is already running, then open Skill Loom from the left nav
 
 ### Safe skill retirement (Loom only)
 
-Red marks a skill that cannot be resolved, not a retired skill. Restore a file removed accidentally; use retirement to clean up after intentional removal. The **Retire** entry is shown only when catalog discovery is complete, no same-name skill resolves, and all recorded file paths are verified missing. Available skills, files still on disk, pathless entries, and incomplete discovery are not eligible.
+Red marks a skill that cannot be resolved, not a retired skill. Restore a file removed accidentally; use retirement to clean up after intentional removal. The **Retire** entry is shown only when catalog discovery is complete, no same-name skill resolves, and all recorded file paths are verified missing. Available skills, files still on disk, pathless entries, and incomplete discovery are not eligible. When a cached local catalog entry points to a removed file, Loom refreshes discovery before deciding and preserves any live same-name candidate.
 
 Every saved role or ability family reference (including presets, dependency edges and conflicts) blocks retirement. Clean and save those graph edits, then inspect again. Draft edits do not count. A recorded missing skill remains listed after its last reference is removed, until explicitly retired.
 
