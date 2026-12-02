@@ -1,5 +1,10 @@
 # 更新记录 / Changelog
 
+## 未发布 / Unreleased
+
+- 修复本地技能文件删除后被 DSH 缓存条目误判为可用。必要时刷新目录，保留有效的同名候选，并在提交退役时重新验证。
+- Refresh DSH discovery when a cached local skill file disappears. Preserve live same-name candidates and recheck on retirement; uncertain discovery still blocks retirement.
+
 ## 0.1.6
 
 - 退役仅用于主动移除后已确认文件缺失、且无已保存引用的技能。正常技能不显示退役；未解析或目录发现不完整不允许退役。

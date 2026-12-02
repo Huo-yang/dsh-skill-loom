@@ -15,6 +15,9 @@
  * @module dsh-skill-loom/catalog
  */
 
+import { stat } from 'node:fs/promises'
+import { isAbsolute } from 'node:path'
+
 /**
  * Build the union view.
  * @param {object} deps - injected seams.
@@ -47,4 +50,71 @@ export async function buildCatalog({ list, agents, agent, base = {}, onError }) 
   }
 
   return byName
+}
+
+/** A missing path is positive evidence; unreadable paths are not. */
+export async function skillFileStatus(path) {
+  try { return (await stat(path)).isFile() ? 'file' : 'other' }
+  catch (error) { return error.code === 'ENOENT' || error.code === 'ENOTDIR' ? 'missing' : 'unknown' }
+}
+
+/**
+ * DSH snapshots expose winners, including runtime shadows, and may be cached
+ * even when complete. A missing winner can mask a live lower-ranked candidate.
+ * Recollect all views once on stale-file evidence before accepting absence.
+ */
+export async function buildRetirementCatalog({ snapshot, agents, caller, cwdOf, invalidate }) {
+  const options = [{}]
+  const workspaces = new Set()
+  let allViews = true
+  const scopes = new Set(agents)
+  if (caller !== undefined) scopes.add(caller)
+  for (const scope of scopes) {
+    try {
+      const cwd = cwdOf(scope)
+      if (cwd !== undefined && !workspaces.has(cwd)) {
+        workspaces.add(cwd)
+        // An agent's layered winner can mask a real project skill.
+        options.push({ cwd })
+      }
+      options.push(cwd === undefined ? { scope } : { scope, cwd })
+    } catch { allViews = false }
+  }
+
+  async function observe() {
+    const repo = new Map(), uncertain = new Set(), files = new Map(), evidence = []
+    let complete = allViews
+    let stale = false
+    for (const view of options) {
+      let result
+      try { result = await snapshot(view) }
+      catch { complete = false; continue }
+      if (result.complete !== true) complete = false
+      for (const skill of result.skills) {
+        evidence.push([skill.name, skill])
+        const shadow = skill.provider === 'skill-loom'
+          && skill.invocation?.modelInvocable === false && skill.invocation?.userInvocable === false
+        const absolute = typeof skill.path === 'string' && isAbsolute(skill.path)
+        // A URL/opaque provider or a runtime registration can supply its own
+        // body. Its optional path is not proof that the skill vanished.
+        const fileBacked = absolute && (shadow || skill.provider === 'filesystem'
+          || (skill.source !== 'runtime' && !['url', 'opaque'].includes(skill.resourceBase?.kind)))
+        if (fileBacked && !files.has(skill.path)) files.set(skill.path, skillFileStatus(skill.path))
+        const status = fileBacked ? await files.get(skill.path) : undefined
+        if (!shadow && (status === 'file' || (!fileBacked && skill.provider !== 'filesystem'))) {
+          if (!repo.has(skill.name)) repo.set(skill.name, skill)
+        } else {
+          uncertain.add(skill.name)
+          if (status === 'missing' && !shadow) stale = true
+        }
+      }
+    }
+    return { repo, uncertain, complete, stale, evidence }
+  }
+
+  const first = await observe()
+  if (!first.stale || !invalidate) return first
+  invalidate()
+  const refreshed = await observe()
+  return { ...refreshed, evidence: [...first.evidence, ...refreshed.evidence] }
 }

@@ -33,7 +33,7 @@ import { BindingStore, bindingsFileFor } from './bindings.js'
 import { restoreBoundRoles, sessionIdOf } from './lifecycle.js'
 import { installRole } from './runtime.js'
 import { createDebouncedTask } from './scheduler.js'
-import { buildCatalog } from './catalog.js'
+import { buildCatalog, buildRetirementCatalog } from './catalog.js'
 import { ROUTE_PREFIX, createResource, toNodeHandler } from './http.js'
 import { createOverrideRegistry, resolveCreatedRole } from './spawn.js'
 import { RoleConflictError, RoleStore } from './store.js'
@@ -107,35 +107,21 @@ export function apply(ctx, config = {}) {
   const store = new RoleStore(rolesDir)
   const familyStore = new RoleStore(join(rolesDir, 'families'))
   const families = createFamilyLibrary(familyStore, store)
+  // DSH exposes invalidation to provider registrations, not snapshot callers.
+  // This empty provider supplies that public hook without contributing skills.
+  let invalidateSkillCatalog
+  ctx.skills.registerProvider?.(control => {
+    invalidateSkillCatalog = control.invalidate
+    return { name: 'skill-loom-retirement', list: async () => [], get: async () => undefined }
+  })
   const retirement = createRetirement({ directory: rolesDir,
     stores: [{ kind: 'role', store }, { kind: 'family', store: familyStore }], builtins: PRESETS,
-    catalog: async caller => {
-      const repo = new Map()
-      let complete = true
-      const collect = async options => {
-        try {
-          const snapshot = await ctx.skills.snapshot(options)
-          if (snapshot.complete !== true) complete = false
-          for (const skill of snapshot.skills) {
-            const first = repo.get(skill.name)
-            if (!first) repo.set(skill.name, skill)
-            else if (typeof skill.path === 'string' && skill.path !== first.path && !first.paths?.includes(skill.path)) {
-              repo.set(skill.name, { ...first, paths: [...(first.paths ?? []), skill.path] })
-            }
-          }
-        } catch { complete = false }
-      }
-      await collect({})
-      const agents = new Set(ctx.agents.list())
-      if (caller !== undefined) agents.add(caller)
-      for (const scope of agents) {
-        try {
-          const cwd = scope.session && ctx.workingDirectory.get(scope.session)
-          await collect(cwd === undefined ? { scope } : { scope, cwd })
-        } catch { complete = false }
-      }
-      return { repo, complete }
-    },
+    catalog: caller => buildRetirementCatalog({
+      snapshot: options => ctx.skills.snapshot(options),
+      agents: ctx.agents.list(), caller,
+      cwdOf: scope => scope.session && ctx.workingDirectory.get(scope.session),
+      invalidate: invalidateSkillCatalog,
+    }),
   })
   for (const entry of BUNDLED_SKILLS) {
     const skill = loadBundledSkill(fileURLToPath(new URL(entry.file, import.meta.url)))

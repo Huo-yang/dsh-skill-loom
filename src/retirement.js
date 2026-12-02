@@ -5,6 +5,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { RoleGraphError, removeMembers } from './api.js'
 import { referencedNames, validateRoleId } from './graph.js'
 import { RoleConflictError } from './store.js'
+import { skillFileStatus } from './catalog.js'
 
 const protectedNames = new Set(['skill-loom-orchestrate', 'skill-loom-review'])
 const fail = (code, message, details) => { throw new RoleGraphError(code, message, details) }
@@ -107,10 +108,11 @@ export function createRetirement({ directory, stores, builtins = [], catalog }) 
   async function available(agent) {
     try {
       const result = await catalog(agent)
-      const { repo, complete } = result instanceof Map ? { repo: result, complete: true } : result
+      const { repo, complete, evidence = [], uncertain = new Set() } = result instanceof Map ? { repo: result, complete: true } : result
+      for (const [name, skill] of evidence) remember(observed, name, skill)
       for (const [name, skill] of repo) remember(observed, name, skill)
-      return { repo, complete }
-    } catch { return { repo: new Map(), complete: false } }
+      return { repo, complete, uncertain }
+    } catch { return { repo: new Map(), complete: false, uncertain: new Set() } }
   }
   function known(data, groups, repo) {
     const all = new Map(Object.entries(data.known))
@@ -139,23 +141,24 @@ export function createRetirement({ directory, stores, builtins = [], catalog }) 
         conflicts: (graph.conflicts ?? []).filter(pair => pair.includes(name)) }
     })
   }
-  async function availability(name, skill, repo, complete) {
+  async function availability(name, skill, { repo, complete, uncertain }) {
     if (repo.has(name)) return 'available'
-    if (!complete) return 'unknown'
+    if (!complete || uncertain.has(name)) return 'unknown'
     const paths = [...new Set(pathsOf(skill))]
     if (paths.length === 0) return 'unresolved'
     for (const path of paths) {
-      try { await stat(path); return 'unresolved' }
-      catch (error) { if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') return 'unknown' }
+      const status = await skillFileStatus(path)
+      if (status !== 'missing') return status === 'unknown' ? 'unknown' : 'unresolved'
     }
     return 'missing'
   }
   async function list(agent) {
     const { data, groups, revision } = await snapshot()
-    const { repo, complete } = await available(agent)
+    const observation = await available(agent)
+    const { repo } = observation
     return { revision, scope: 'Loom only; provider files and other applications are unchanged.', skills: await Promise.all([...known(data, groups, repo)].map(async ([name, skill]) => ({
       ...metadata(skill), name, retired: Object.hasOwn(data.retired, name),
-      availability: await availability(name, skill, repo, complete),
+      availability: await availability(name, skill, observation),
       protected: protectedNames.has(name), references: references(groups, name),
     }))) }
   }
@@ -188,7 +191,8 @@ export function createRetirement({ directory, stores, builtins = [], catalog }) 
     return withLock(async () => {
       const { data, groups, revision } = await snapshot()
       if (revision !== input.revision) fail('RETIREMENT_STALE', 'Saved graphs or retirement state changed; inspect again.')
-      const { repo, complete } = await available(agent)
+      const observation = await available(agent)
+      const { repo } = observation
       const all = known(data, groups, repo)
       if (!all.has(input.name)) fail('SKILL_UNKNOWN', 'Unknown name; nothing was recorded.')
       if (protectedNames.has(input.name)) fail('SKILL_PROTECTED', 'Built-in Loom management skills cannot be retired.')
@@ -197,7 +201,7 @@ export function createRetirement({ directory, stores, builtins = [], catalog }) 
       const retired = Object.hasOwn(data.retired, input.name)
       if (input.action === 'retire' ? retired : !retired) return { changed: false }
       if (input.action === 'retire') {
-        const status = await availability(input.name, all.get(input.name), repo, complete)
+        const status = await availability(input.name, all.get(input.name), observation)
         if (status === 'unknown') fail('RETIREMENT_UNCERTAIN', 'Skill discovery or file status could not be verified; no changes made.')
         if (status !== 'missing') fail('SKILL_NOT_MISSING', 'Only a skill with verified missing files can be retired.', { availability: status })
       }

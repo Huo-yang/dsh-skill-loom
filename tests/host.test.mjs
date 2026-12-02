@@ -33,10 +33,17 @@ test('live edits refresh the bound agent and an unsuccessful bind preserves its 
   let rejectShadow = false
   const catalog = [skill]
   let catalogComplete = true
+  let refreshCatalog
+  let refreshes = 0
   const skills = {
     list: () => catalog,
     snapshot: () => ({ skills: catalog, complete: catalogComplete }),
     get: () => skill,
+    registerProvider(factory) {
+      const provider = factory({ invalidate() { refreshes++; refreshCatalog?.() } })
+      assert.equal(provider.name, 'skill-loom-retirement')
+      return () => {}
+    },
     register(definition) {
       if (definition.invocation?.modelInvocable !== false) {
         packagedSkills.set(definition.name, definition)
@@ -232,6 +239,45 @@ test('live edits refresh the bound agent and an unsuccessful bind preserves its 
     await post(route + '/history', { action: 'redo', expectedRevision: cleanUndo.role.revision }, 400)
     assert.deepEqual((await request(route)).history, cleanUndo.history)
 
+  })
+
+  await t.test('a deleted but cached skill is refreshed for both Web and Agent retirement', async () => {
+    const name = 'cached-deleted-skill'
+    const path = join(rolesDir, 'cached-SKILL.md')
+    const fallback = join(rolesDir, 'fallback-SKILL.md')
+    const install = path => catalog.push({ name, path, source: 'custom', provider: 'filesystem' })
+    const removeName = () => {
+      const index = catalog.findIndex(entry => entry.name === name)
+      if (index !== -1) catalog.splice(index, 1)
+    }
+    const inspect = () => tools.get('skill_retirement').execute({ action: 'inspect', name })
+    const count = refreshes
+    await writeFile(path, 'Original skill')
+    install(path)
+    try {
+      assert.equal((await inspect()).skill.availability, 'available')
+      assert.equal(refreshes, count)
+      await rm(path)
+      await writeFile(fallback, 'Lower-priority same-name skill')
+      refreshCatalog = () => { removeName(); install(fallback) }
+      const web = await request('/skills')
+      assert.equal(web.skills.find(skill => skill.name === name).path, fallback)
+      assert.equal(web.skills.find(skill => skill.name === name).availability, 'available')
+      const input = { action: 'retire', name, confirm: true, revision: web.revision }
+      assert.equal((await post('/skills', input, 400)).code, 'SKILL_NOT_MISSING')
+      await rm(fallback)
+      refreshCatalog = removeName
+      const missing = await inspect()
+      assert.equal(missing.skill.availability, 'missing')
+      // Reintroduce a stale snapshot before committing; the write rechecks too.
+      install(fallback)
+      assert.equal((await post('/skills', { ...input, revision: missing.revision })).result.retired, true)
+      assert.equal(refreshes, count + 3)
+      assert.equal((await inspect()).skill.retired, true)
+    } finally {
+      removeName()
+      refreshCatalog = undefined
+    }
   })
 
   await t.test('Agent previews and saves both role and family cleanup before retiring an intentionally removed skill', async () => {
