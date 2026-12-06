@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 
-import { buildCatalog } from '../src/catalog.js'
+import { buildCatalog, buildRetirementCatalog } from '../src/catalog.js'
 
 const summary = name => ({ name, description: name.toUpperCase() })
 
@@ -66,4 +69,48 @@ test('base options reach every lookup', async () => {
   }
   await buildCatalog({ list, agent: 'agent1', base: { cwd: '/w' } })
   assert.deepEqual(seen, [{ cwd: '/w' }, { cwd: '/w', scope: 'agent1' }])
+})
+
+test('retirement retains opaque same-name candidates across scopes and sees unscoped project alternatives', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-catalog-copies-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const file = join(dir, 'SKILL.md')
+  const missing = { name: 'same', path: file, provider: 'filesystem' }
+  const remote = { name: 'same', provider: 'remote', resourceBase: { kind: 'url', url: 'https://example.test/skill' } }
+  const scoped = {}
+  const lookup = args => buildRetirementCatalog({
+    snapshot: async ({ scope, cwd }) => ({ complete: true, skills: scope ? [remote] : cwd ? [missing] : [] }),
+    agents: [scoped], cwdOf: () => dir, ...args,
+  })
+  const without = await lookup()
+  assert.equal(without.repo.get('same'), remote)
+  assert.equal(without.uncertain.has('same'), true)
+  await writeFile(file, 'Local alternative')
+  const present = await lookup()
+  assert.equal(present.repo.get('same'), missing)
+  assert.equal(present.uncertain.has('same'), false)
+})
+
+test('retirement fails closed for a remaining stale winner, a shadow, or an unstatable file', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-catalog-unknown-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const looping = join(dir, 'loop.md')
+  try { await symlink(looping, looping) }
+  catch (error) {
+    // Windows may require Developer Mode to create symlinks.
+    if (process.platform !== 'win32' || !['EPERM', 'EACCES'].includes(error.code)) throw error
+    await mkdir(looping)
+  }
+  const stale = { name: 'stale', provider: 'filesystem', path: join(dir, 'absent.md') }
+  const shadow = { name: 'shadow', provider: 'skill-loom', path: stale.path,
+    invocation: { modelInvocable: false, userInvocable: false } }
+  const unreadable = { name: 'unreadable', provider: 'filesystem', path: looping }
+  let refreshes = 0
+  const observed = await buildRetirementCatalog({
+    snapshot: async () => ({ complete: true, skills: [stale, shadow, unreadable] }),
+    cwdOf: () => undefined, invalidate: () => refreshes++,
+  })
+  assert.equal(refreshes, 1)
+  assert.equal(observed.repo.size, 0)
+  assert.deepEqual([...observed.uncertain].sort(), ['shadow', 'stale', 'unreadable'])
 })

@@ -33,14 +33,30 @@ dsh plugin --profile web add @huo-yang/dsh-skill-loom
 dsh web
 ```
 
-Restart DSH Web if it is already running, then open Skill Loom from the left navigation or a conversation’s right sidebar. You can also download a `.tgz` from [GitHub Releases](https://github.com/Huo-yang/dsh-skill-loom/releases) and pass its path in place of the package name.
+Restart DSH Web if it is already running, then open Skill Loom from the left navigation or a conversation’s right sidebar. For local installation, use the packaged plugin `.tgz`, not GitHub’s automatic Source code archives. For a version published on npm, download it on a connected machine with `npm pack @huo-yang/dsh-skill-loom@<version>`, then pass the file path in place of the package name.
 
 ## Quick start
 
 1. **Build a role.** Create a role and drag skills from the library onto its root. Drop a skill onto another skill to connect them. Drag an existing node to the canvas removal zone to remove it.
-2. **Reuse an ability family.** An ability family stores related skills and their dependencies. Drop one onto the role root or another skill to add missing nodes and edges. Existing skills are shared.
+2. **Reuse an ability family.** An ability family stores related skills and their dependencies. Drop one onto the role root or another skill to add missing nodes and edges. Existing skills are shared. Canvas nodes stay the same size; pan to see parts of the graph outside the viewport.
 3. **Save and bind.** Graph changes stay in a draft with undo and redo until you save. Choose a role next to the composer when starting a DSH conversation. Once it starts, use the session header to see the active role, switch it, or restore the default. Switching is unavailable while the session is running. The role description appears in the UI. The persona you set in the upper-right canvas controls is injected into bound sessions.
-4. **Inspect health.** Red indicates a missing skill. Gray indicates a skill directly or indirectly blocked by a missing dependency. Hover over a skill to inspect its description, dependencies and membership.
+4. **Inspect health.** Hover over a skill in the library to see its description and source, even before selecting a role. An empty source is shown as “Unknown”. Dependencies and membership appear once the current role or ability-family draft has a graph and plan ready. Red indicates a missing skill. Gray indicates a skill directly or indirectly blocked by a missing dependency. When the right pane is already on Skills → All or Included, clicking a skill on the role canvas highlights its matching row and scrolls it into view if needed. It never changes tabs or clears the search.
+
+### Safe skill retirement (Loom only)
+
+Red marks a skill that cannot be resolved, not a retired skill. Restore a file removed accidentally; use retirement to clean up after intentional removal. The **Retire** entry is shown only when catalog discovery is complete, no same-name skill resolves, and all recorded file paths are verified missing. Available skills, files still on disk, pathless entries, and incomplete discovery are not eligible. When a cached local catalog entry points to a removed file, Loom refreshes discovery before deciding and preserves any live same-name candidate.
+
+Every saved role or ability family reference (including presets, dependency edges and conflicts) blocks retirement. Clean and save those graph edits, then inspect again. Draft edits do not count. A recorded missing skill remains listed after its last reference is removed, until explicitly retired.
+
+Retirement never deletes `SKILL.md`, uninstalls providers or changes DSH/other applications. It prevents Loom from saving references to that exact skill name. Restore from the list before referencing it again; restoration does not make a missing skill available. Names span all same-name providers/scopes and remain retired when files reappear. The two bundled management skills cannot be retired. Reading, inspection and cleanup proposals do not write files.
+
+`skill_retirement` supports `help/list/inspect/propose/retire/restore`. Writes require authorization for the named skill, `confirm=true` and a fresh snapshot `revision`. During skill iteration, an agent can inspect the named old skill, preview and save authorized dependency edits, then re-inspect and retire it without a Web click. UI and tools share backend validation. Copying, applying families, import-like saves and undo/redo cannot reintroduce retired references; rejected history restoration does not consume the stack. Missing anchors and red/gray dependency diagnostics are preserved on save.
+
+`skill-retirement.json` in the roles directory stores flags and minimal known-skill metadata, never skill bodies. Read-only observations stay in memory. Successful explicit graph saves/deletions and retirement/restoration persist known names so they remain actionable after reference cleanup and catalog disappearance. Read-only observations of subsequently vanished, never-saved names are not guaranteed across restart; arbitrary unseen names cannot be enrolled.
+
+All Loom graph writes and retirement share a directory lock and recheck the saved snapshot. Busy locks, corrupt/unreadable graphs or retirement state fail closed. Crash-left `.skill-loom-write-lock` directories are not stolen automatically; first verify that no writer is active before manual handling. No automatic data repair is performed. External JSON edits or older processes ignoring this lock are outside the concurrency guarantee. Graph and metadata files are not one atomic transaction. Each graph write first records `.skill-loom-pending-write.json`. An interrupted or partial write retains this marker and blocks graph reads, further writes and retirement checks; cleanup is never confirmed from incomplete state. Reconcile the recorded previous graph, intended metadata and actual files before manual handling; never just delete the marker or blindly retry. An ordinary failure clears the marker only when graph bytes are confirmed unchanged.
+
+Pending-write recovery is an explicit offline operator procedure, not an automatic tool action: stop all writers, back up the marker and actual files, verify the target paths, restore the exact `previousGraph` and `previousMetadata` bytes, verify them, and move the marker to the backup only after reconciliation. Keep attempted-write backups. After restart the old references block retirement again; review and save cleanup before explicitly retiring. See [the recovery procedure](docs/ARCHITECTURE.md).
 
 ### Let DSH edit the graph
 
@@ -49,6 +65,10 @@ Create a role, drop the built-in orchestration family onto its root and save. St
 > Create a role for reviewing project documentation. Check its skill prerequisites, save the result, and open Skill Loom in this conversation’s right sidebar so I can review it.
 
 DSH uses `role_graph` for roles, `role_family` to create, update and reuse families, and `role_review` to open the saved graph in the current Web conversation. An open editor preserves your unsaved draft.
+
+Role creation through `role_graph` and the Web API accepts an optional `description`, with the same whitespace normalization and 160-character limit as editing. Omission does not generate a summary. Lists, details and reloads preserve it.
+
+The `role_family` tool supports explicit template deletion. First list/show the exact ID, revision and name; explain the template-only scope and obtain user confirmation. Then call `role_family({action:"delete",family:"<exact-id>",revision:1,confirm:true})` using the current positive integer revision the user reviewed. Display names, missing confirmation and invalid/stale revisions are rejected. Show the latest record after a conflict; never silently retry. Built-in presets cannot be deleted. Skill files and graphs already applied to roles remain unchanged, and those role references still block skill retirement.
 
 ## How DSH manages skills
 

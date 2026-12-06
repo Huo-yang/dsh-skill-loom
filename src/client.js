@@ -602,8 +602,7 @@ button.loom-role-summary:hover { background: var(--dsw-alias-bg-multi-select, rg
         'aria-label': t(role.name + ' 的依赖图', role.name + ' dependency graph'),
         // Without overflow: visible the root SVG clips to its viewBox, so a node
         // carried past the canvas edge simply disappears.
-        style: { display: 'block', margin: '0 auto', touchAction: 'none', overflow: 'visible',
-          ...(preview ? { maxWidth: '100%', height: 'auto' } : {}) },
+        style: { display: 'block', margin: '0 auto', touchAction: 'none', overflow: 'visible' },
         onPointerMove: moveLink,
         onPointerUp: endLink,
         onPointerCancel: () => setDrag(undefined),
@@ -814,7 +813,7 @@ button.loom-role-summary:hover { background: var(--dsw-alias-bg-multi-select, rg
         }
         return levels.get(name)
       }
-      const available = new Set(skills.map(skill => skill.name))
+      const available = new Set(skills.filter(skill => !skill.retired && (skill.availability === undefined || skill.availability === 'available')).map(skill => skill.name))
       const red = members.filter(name => !available.has(name))
       const blocked = new Map(red.map(name => [name, [name]]))
       const gray = []
@@ -969,6 +968,8 @@ button.loom-role-summary:hover { background: var(--dsw-alias-bg-multi-select, rg
       const [roleGraphSaving, setRoleGraphSaving] = useState(false)
       const [detail, setDetail] = useState({ status: 'idle' })
       const [selectedSkill, setSelectedSkill] = useState(undefined)
+      const skillListRef = useRef(null)
+      const [retirementTarget, setRetirementTarget] = useState(undefined)
       const [insertedFamily, setInsertedFamily] = useState(undefined)
       useEffect(() => {
         if (!insertedFamily) return undefined
@@ -1028,9 +1029,8 @@ button.loom-role-summary:hover { background: var(--dsw-alias-bg-multi-select, rg
       const [appsLoading, setAppsLoading] = useState(false)
       const zoneRef = useRef(undefined)
 
-      // Right-drag pans the canvas. Scroll offsets are used rather than a CSS
-      // transform so the browser keeps its scrollbars and wheel scrolling intact.
       const canvasRef = useRef(undefined)
+      const diagramRef = useRef(null)
       const panRef = useRef(undefined)
       const [panning, setPanning] = useState(false)
       const [rolePan, setRolePan] = useState({ x: 0, y: 0 })
@@ -1041,6 +1041,35 @@ button.loom-role-summary:hover { background: var(--dsw-alias-bg-multi-select, rg
         if (id !== previewId) setPreviewPan({ x: 0, y: 0 })
         setPreviewId(id)
       }
+
+      const clampPan = useCallback(({ x, y }) => {
+        const canvas = canvasRef.current
+        const diagram = diagramRef.current
+        if (!canvas || !diagram) return { x, y }
+        const clamp = (value, origin, size, viewport) => {
+          // Keep the usual drag room for a small graph. For a large graph,
+          // allow the far edge to reach the viewport without scaling the nodes.
+          const slack = viewport * 0.6
+          return Math.max(Math.min(-slack, viewport - origin - size),
+            Math.min(Math.max(slack, -origin), value))
+        }
+        return {
+          x: clamp(x, diagram.offsetLeft, diagram.offsetWidth, canvas.clientWidth),
+          y: clamp(y, diagram.offsetTop, diagram.offsetHeight, canvas.clientHeight),
+        }
+      }, [])
+      useLayoutEffect(() => {
+        // Rebound old offsets after resizing the window or swapping to a smaller graph.
+        const observer = new ResizeObserver(() => {
+          setPan(current => {
+            const next = clampPan(current)
+            return next.x === current.x && next.y === current.y ? current : next
+          })
+        })
+        if (canvasRef.current) observer.observe(canvasRef.current)
+        if (diagramRef.current) observer.observe(diagramRef.current)
+        return () => observer.disconnect()
+      }, [clampPan, setPan])
 
       const beginPan = event => {
         const element = canvasRef.current
@@ -1056,24 +1085,21 @@ button.loom-role-summary:hover { background: var(--dsw-alias-bg-multi-select, rg
         setPanning(true)
       }
       const startPan = event => {
-        // Middle drag only: browsers (and some trackpad drivers) claim the right
-        // button for their own gestures, so panning on right-drag collides.
-        if (event.button !== 1) return
+        // Editing keeps middle drag so the primary button can edit the graph.
+        // Preview/extraction can also pan with the primary button or touch;
+        // extraction nodes and overlay controls keep their own clicks.
+        const onCanvas = event.target === canvasRef.current || diagramRef.current?.contains(event.target)
+        if (event.button !== 1 && !(event.button === 0 && (previewFamily || extraction)
+          && onCanvas && !event.target.closest?.('.loom-graph-select-node'))) return
         beginPan(event)
       }
       const movePan = event => {
         const start = panRef.current
         if (start === undefined) return
-        const element = canvasRef.current
-        // Bound the pan to a fraction of the viewport: the graph can be pushed
-        // aside but never dragged out of reach.
-        const maxX = element === undefined ? 0 : element.clientWidth * 0.6
-        const maxY = element === undefined ? 0 : element.clientHeight * 0.6
-        const clamp = (value, max) => Math.max(-max, Math.min(max, value))
-        setPan({
-          x: clamp(start.px + (event.clientX - start.x), maxX),
-          y: clamp(start.py + (event.clientY - start.y), maxY),
-        })
+        setPan(clampPan({
+          x: start.px + (event.clientX - start.x),
+          y: start.py + (event.clientY - start.y),
+        }))
       }
       const endPan = event => {
         if (panRef.current === undefined) return
@@ -1695,6 +1721,24 @@ button.loom-role-summary:hover { background: var(--dsw-alias-bg-multi-select, rg
       const filtered = !shownPlan || skillMembership === 'all' ? matches
         : matches.filter(skill => members.has(skill.name) === (skillMembership === 'included'))
 
+      const selectCanvasSkill = name => {
+        setSelectedSkill(name)
+        if (name === undefined || libraryTab !== 'skills' || skillMembership === 'excluded') return
+
+        // The filters and list do not change on selection. Locate the rendered
+        // row on every click, including a repeat click after manual scrolling.
+        const listEl = skillListRef.current
+        const row = listEl?.querySelector(`[data-skill-name="${CSS.escape(name)}"]`)
+        if (!row || !listEl.clientHeight) return
+
+        // Scroll only this list, not any containing page, and don't move focus.
+        const { top, bottom, height } = row.getBoundingClientRect()
+        const listTop = listEl.getBoundingClientRect().top + listEl.clientTop
+        const listBottom = listTop + listEl.clientHeight
+        if (top < listTop || height > listEl.clientHeight) listEl.scrollTop += top - listTop
+        else if (bottom > listBottom) listEl.scrollTop += bottom - listBottom
+      }
+
       // Two panes in both layouts; only the split direction differs. The wide page
       // puts the list beside the graph, the narrow one below it — no floating panel
       // means nothing has to be lifted above it while dragging.
@@ -1712,7 +1756,7 @@ button.loom-role-summary:hover { background: var(--dsw-alias-bg-multi-select, rg
         ...styles.canvasFill,
         position: 'relative',
         inset: 'auto',
-        flex: '1 1 auto',
+        flex: compact ? '1 1 52%' : '1 1 0',
         minWidth: 0,
         minHeight: compact ? 160 : 0,
         paddingRight: 0,
@@ -1736,7 +1780,8 @@ button.loom-role-summary:hover { background: var(--dsw-alias-bg-multi-select, rg
       const feedbackText = error ?? (notice === FAMILY_SAVED ? undefined : notice)
       const hover = libraryHover.hover
       const skillDetailGraph = familyDraft ? draftGraph : roleCanvas && libraryTab === 'skills' ? role : undefined
-      const hoveredSkill = skillDetailGraph && hover?.kind === 'skill'
+      const skillDetailPlan = skillDetailGraph ? (familyDraft ? draftPlan : plan) : undefined
+      const hoveredSkill = hover?.kind === 'skill'
         ? filtered.find(skill => skill.name === hover.id) : undefined
       const familyKeywords = familyQuery.toLowerCase().trim().split(/\s+/).filter(Boolean)
       const visibleFamilies = families.filter(family => {
@@ -1758,6 +1803,7 @@ button.loom-role-summary:hover { background: var(--dsw-alias-bg-multi-select, rg
           ref: canvasRef,
           style: {
             ...canvasStyle,
+            touchAction: previewFamily || extraction ? 'none' : undefined,
             cursor: panning ? 'grabbing' : 'default',
           },
           onPointerDown: startPan,
@@ -1777,16 +1823,16 @@ button.loom-role-summary:hover { background: var(--dsw-alias-bg-multi-select, rg
             onPointerDown: event => event.stopPropagation(),
           }, hoveredFamily ? h(LibraryDetail, { kind: 'family', name: familyName(hoveredFamily) },
             h('div', { style: styles.muted }, familyDescription(hoveredFamily) || t('暂无简介', 'No description'))) : h(SkillDetail, {
-            key: hoveredSkill.name, graph: skillDetailGraph, plan: shownPlan,
+            key: hoveredSkill.name, graph: skillDetailGraph, plan: skillDetailPlan,
             kind: familyDraft ? 'family' : 'role', skills: list.skills, skillName: hoveredSkill.name,
             apps, appsLoading, loadApps, launchInApp, folderOf,
           })),
           h('div', {
+            ref: diagramRef,
             style: {
               transform: `translate(${pan.x}px, ${pan.y}px)`,
-              width: previewFamily || extraction ? '100%' : 'fit-content',
-              padding: previewFamily || extraction ? '0 16px' : undefined,
-              boxSizing: 'border-box',
+              flex: '0 0 auto',
+              width: 'fit-content',
               margin: '0 auto',
             },
           }, [
@@ -1823,10 +1869,7 @@ button.loom-role-summary:hover { background: var(--dsw-alias-bg-multi-select, rg
                   role,
                   plan,
                   selected: selectedSkill,
-                  onSelect: name => {
-                    if (name !== undefined) setLibraryTab('skills')
-                    setSelectedSkill(name)
-                  },
+                  onSelect: selectCanvasSkill,
                   onOpenRoot: () => setRoleDetailsOpen(true),
                   onCreateEdge: linkRoleSkill,
                   libraryDrag: dragCard,
@@ -1955,6 +1998,11 @@ button.loom-role-summary:hover { background: var(--dsw-alias-bg-multi-select, rg
           onCancel: () => setRoleSwitchTarget(undefined),
         }),
         h('style', { key: 'loom-css' }, MENU_CSS),
+        retirementTarget && h(SkillRetirementDialog, {
+          key: retirementTarget, name: retirementTarget,
+          onClose: () => setRetirementTarget(undefined),
+          onChanged: () => { setRetirementTarget(undefined); void loadList() },
+        }),
         dragCard && h('div', {
           key: 'drag-card', className: 'loom-drag-card', 'aria-hidden': true,
           style: { left: dragCard.left, top: dragCard.top, width: dragCard.width, height: dragCard.height },
@@ -2088,7 +2136,7 @@ button.loom-role-summary:hover { background: var(--dsw-alias-bg-multi-select, rg
                   remove: item => setDeleteTarget({ kind: 'family', item }),
                   previewId, openPreview, loadFamilies, bindLibraryDrag, startExtraction, bindLibraryHover: libraryHover.bind,
                 })
-                : h('div', { key: 'list', style: styles.skillScroll, tabIndex: 0,
+                : h('div', { key: 'list', ref: skillListRef, style: styles.skillScroll, tabIndex: 0,
                   role: 'region', 'aria-label': t('技能列表', 'Skill list') }, filtered.length === 0
                   ? h('div', { className: 'loom-skill-empty', role: 'status' },
                     keywords.length ? t('没有符合搜索和筛选条件的技能', 'No skills match the search and filters')
@@ -2096,22 +2144,24 @@ button.loom-role-summary:hover { background: var(--dsw-alias-bg-multi-select, rg
                         : shownPlan && skillMembership === 'excluded' ? t('没有未纳入的技能', 'No excluded skills') : t('没有可用技能', 'No available skills'))
                   : filtered.map(skill => {
                 const member = members.has(skill.name)
-                const stateColor = (shownPlan?.red ?? []).includes(skill.name) ? COLORS.red
+                const stateColor = (shownPlan?.red ?? []).includes(skill.name) || (!skill.retired && skill.availability === 'missing') ? COLORS.red
                   : (shownPlan?.gray ?? []).some(row => row.name === skill.name) ? COLORS.gray
                     : member ? COLORS.runtime : COLORS.member
                 return h('div', {
                   key: skill.name,
                   className: 'loom-card loom-skill-card',
+                  'data-skill-name': skill.name,
                   'data-selected': (familyDraft ? draftSelection : selectedSkill) === skill.name,
                   tabIndex: 0, role: 'button',
-                  ...(skillDetailGraph && libraryHover.bind('skill', skill.name)),
+                  ...libraryHover.bind('skill', skill.name),
                   ...bindLibraryDrag({ name: skill.name, color: stateColor }, () => {
                     if (familyDraft) setDraftSelection(skill.name)
                     else setSelectedSkill(skill.name)
-                  }, familyDraft ? draftSaving : pending || !roleReady),
+                  }, skill.retired || (familyDraft ? draftSaving : pending || !roleReady)),
                   onKeyDown: event => {
                     if (event.key !== 'Enter' && event.key !== ' ') return
                     event.preventDefault()
+                    if (skill.retired) { setRetirementTarget(skill.name); return }
                     if (familyDraft) {
                       linkDraft(skill.name, '__role__')
                       setDraftSelection(skill.name)
@@ -2120,6 +2170,16 @@ button.loom-role-summary:hover { background: var(--dsw-alias-bg-multi-select, rg
                 }, [
                   h('span', { key: 'status', style: styles.dot(stateColor) }),
                   h('span', { key: 'n', className: 'loom-card-name' }, skill.name),
+                  skill.retired && h('span', { key: 'retired', className: 'loom-card-info' }, t('已退役', 'Retired')),
+                  skill.availability && skill.availability !== 'available' && h('span', { key: 'availability', className: 'loom-card-info' },
+                    skill.availability === 'unknown' ? t('目录状态未知', 'Catalog unknown') : skill.availability === 'missing' ? t('已知文件缺失', 'Known file missing') : t('当前目录不可解析', 'Unresolved in catalog')),
+                  !skill.protected && (skill.retired || skill.availability === 'missing') && h('button', {
+                    key: 'retirement', type: 'button', className: 'loom-option',
+                    'aria-label': (skill.retired ? t('恢复技能 ', 'Restore skill ') : t('检查退役 ', 'Inspect retirement ')) + skill.name,
+                    onPointerDown: event => event.stopPropagation(),
+                    onKeyDown: event => event.stopPropagation(),
+                    onClick: event => { event.stopPropagation(); libraryHover.hide(); setRetirementTarget(skill.name) },
+                  }, skill.retired ? t('恢复', 'Restore') : t('退役', 'Retire')),
                   shownPlan && h('span', {
                     key: 'm', className: 'loom-card-info loom-skill-state', 'data-member': member,
                   }, member ? t('已纳入', 'Included') : t('未纳入', 'Excluded')),
@@ -2129,6 +2189,71 @@ button.loom-role-summary:hover { background: var(--dsw-alias-bg-multi-select, rg
           ])
           : null)
     }
+    function SkillRetirementDialog({ name, onClose, onChanged }) {
+      const ref = useRef(null)
+      const [snapshot, setSnapshot] = useState(undefined)
+      const [error, setError] = useState('')
+      const [pending, setPending] = useState(false)
+      const refresh = async () => {
+        setSnapshot(undefined)
+        setError('')
+        try {
+          const response = await fetch(API + '/skills', { cache: 'no-store' })
+          if (!response.ok) throw new Error(t('无法确认已保存引用，请稍后重试。', 'Saved references could not be verified. Retry later.'))
+          const body = await response.json()
+          const skill = body.skills.find(skill => skill.name === name)
+          if (!skill) throw new Error(t('技能未被识别，请刷新列表。', 'Unknown skill. Refresh the list.'))
+          setSnapshot({ revision: body.revision, skill })
+        } catch (cause) { setError(String(cause.message ?? cause)) }
+      }
+      useEffect(() => {
+        ref.current.showModal()
+        void refresh()
+        return () => ref.current?.close()
+      }, [])
+      const skill = snapshot?.skill
+      const blocked = !skill || skill.protected || (!skill.retired && (skill.references.length > 0 || skill.availability !== 'missing'))
+      const change = async () => {
+        if (pending || blocked) return
+        setPending(true)
+        try {
+          const response = await fetch(API + '/skills', { method: 'POST', headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ action: skill.retired ? 'restore' : 'retire', name, revision: snapshot.revision, confirm: true }) })
+          const body = await response.json()
+          if (!response.ok) throw new Error(body.message ?? t('操作被拒绝，请刷新检查。', 'Rejected. Refresh and inspect again.'))
+          onChanged()
+        } catch (cause) { setError(String(cause.message ?? cause)); setSnapshot(undefined) }
+        finally { setPending(false) }
+      }
+      return h('dialog', { ref, className: 'loom-confirm-dialog', 'aria-label': t('技能退役与恢复', 'Skill retirement and restoration'),
+        style: { maxHeight: '85vh', overflowY: 'auto' },
+        onCancel: event => { event.preventDefault(); if (!pending) onClose() },
+      }, [
+        h('h2', { key: 'title', style: styles.h2 }, name),
+        h('p', { key: 'scope' }, t('退役仅用于已主动移除的缺失技能，不会删除文件或卸载插件。如果是误删，请先恢复文件。', 'Retire only a missing skill you intentionally removed. This does not delete files or uninstall providers. If removal was accidental, restore the file instead.')),
+        skill && h('p', { key: 'state' }, (skill.retired ? t('已退役', 'Retired') : t('未退役', 'Not retired')) + ' · ' +
+          (skill.availability === 'available' ? t('目录可用', 'Available in catalog') : skill.availability === 'unknown' ? t('目录状态未知', 'Catalog unknown') : skill.availability === 'missing' ? t('已知文件缺失', 'Known file missing') : t('当前目录不可解析', 'Unresolved in catalog'))),
+        skill && !skill.retired && skill.availability !== 'missing' && h('p', { key: 'not-missing' },
+          t('仅确认文件缺失的技能可以退役。', 'Only skills with verified missing files can be retired.')),
+        skill?.protected && h('p', { key: 'protected' }, t('内置管理技能不可退役。', 'Built-in management skills cannot be retired.')),
+        !!skill?.references.length && h('div', { key: 'refs' }, [
+          h('p', { key: 'instruction' }, t('以下已保存引用阻止退役。请到对应图显式清理依赖并保存；仅修改草稿不算清理。', 'These saved references block retirement. Explicitly clean dependencies in each graph and save; draft edits do not count.')),
+          ...skill.references.map(reference => h('div', { key: reference.kind + reference.id, style: styles.section }, [
+            h('strong', { key: 'name' }, kindName(reference.kind) + ' · ' + reference.name),
+            ...reference.paths.map((path, i) => h('p', { key: i }, path.join(' → '))),
+            ...(reference.conflicts ?? []).map((pair, i) => h('p', { key: 'conflict-' + i }, t('冲突约束：', 'Conflict constraint: ') + pair.join(' ↔ '))),
+          ])),
+        ]),
+        error && h('p', { key: 'error', role: 'alert', style: styles.error }, error),
+        h('div', { key: 'actions', className: 'loom-confirm-actions' }, [
+          h('button', { key: 'close', type: 'button', disabled: pending, onClick: onClose }, t('取消', 'Cancel')),
+          h('button', { key: 'refresh', type: 'button', disabled: pending, onClick: () => void refresh() }, t('刷新检查', 'Refresh check')),
+          h('button', { key: 'confirm', type: 'button', disabled: pending || blocked, onClick: () => void change() },
+            skill?.retired ? t('确认恢复', 'Confirm restore') : t('确认退役', 'Confirm retirement')),
+        ]),
+      ])
+    }
+
     function LibrarySearch({ query, setQuery, label }) {
       return h('div', { className: 'loom-search' }, [
         h('svg', { key: 'icon', width: 15, height: 15, viewBox: '0 0 16 16', 'aria-hidden': true,
@@ -2518,22 +2643,26 @@ button.loom-role-summary:hover { background: var(--dsw-alias-bg-multi-select, rg
         document.addEventListener('pointerdown', onDown, true)
         return () => document.removeEventListener('pointerdown', onDown, true)
       }, [pickerOpen])
-      useEffect(() => setPickerOpen(false), [skillName, graph.id])
+      useEffect(() => setPickerOpen(false), [skillName, graph?.id])
 
-      const members = plan.members ?? []
+      // Catalog metadata remains useful before a canvas is available. Never
+      // interpret a missing/loading graph or plan as an excluded skill.
+      const hasGraphContext = !!graph && Array.isArray(graph.edges) && Array.isArray(plan?.members)
+      const members = hasGraphContext ? plan.members : []
       const member = members.includes(skillName)
       const info = (skills ?? []).find(skill => skill.name === skillName)
-      const outgoing = (graph.edges ?? []).filter(edge => edge.from === skillName).sort((a, b) => compareName(a.to, b.to))
-      const incoming = (graph.edges ?? []).filter(edge => edge.to === skillName).sort((a, b) => compareName(a.from, b.from))
+      const outgoing = (hasGraphContext ? graph.edges : []).filter(edge => edge.from === skillName).sort((a, b) => compareName(a.to, b.to))
+      const incoming = (hasGraphContext ? graph.edges : []).filter(edge => edge.to === skillName).sort((a, b) => compareName(a.from, b.from))
 
-      const stateLabel = (plan.red ?? []).includes(skillName)
+      const stateLabel = !hasGraphContext ? undefined : (plan.red ?? []).includes(skillName)
         ? t('缺失（红）', 'Missing (red)')
         : (plan.gray ?? []).some(row => row.name === skillName) ? t('受阻（灰）', 'Blocked (gray)') : member ? t('可用', 'Available') : t('未纳入', 'Excluded')
 
       const children = [
-        h('div', { key: 'state', style: styles.muted }, `${stateLabel}${info?.source ? ` · ${info.source}` : ''}`),
+        stateLabel && h('div', { key: 'state', style: styles.muted }, stateLabel),
+        h('div', { key: 'source', style: styles.muted }, t('来源：', 'Source: ') + (info?.source?.trim() || t('未知', 'Unknown'))),
+        h('div', { key: 'desc', style: { ...styles.muted, marginTop: 6 } }, info?.description?.trim() || t('暂无简介', 'No description')),
       ]
-      if (info?.description) children.push(h('div', { key: 'desc', style: { ...styles.muted, marginTop: 6 } }, info.description))
       if (info?.path !== undefined) {
         // One entry, no shortcut: the user always picks the application, so a
         // stray click never launches something they did not choose.
@@ -2575,6 +2704,8 @@ button.loom-role-summary:hover { background: var(--dsw-alias-bg-multi-select, rg
                 ]))),
         ]))
       }
+      if (!hasGraphContext) return h(LibraryDetail, { kind: 'skill', name: skillName }, children)
+
       children.push(h('div', { key: 'member', style: styles.section },
         h('div', { style: styles.empty },
           member ? t('已纳入该' + kindName(kind) + '。', 'Included in this ' + kindName(kind) + '.') : t('尚未纳入。拖到' + kindName(kind) + '节点即可纳入。', 'Drag onto the ' + kindName(kind) + ' node to include it.'))))

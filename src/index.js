@@ -28,17 +28,18 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import { PERSONA_PREFIX_SECTION } from '@deepseek-ai/dsh-system-prompt'
 
 import { RoleGraphError, createRoleGraphApi } from './api.js'
-import { computeHealth } from './graph.js'
+import { computeHealth, validateRoleId } from './graph.js'
 import { BindingStore, bindingsFileFor } from './bindings.js'
 import { restoreBoundRoles, sessionIdOf } from './lifecycle.js'
 import { installRole } from './runtime.js'
 import { createDebouncedTask } from './scheduler.js'
-import { buildCatalog } from './catalog.js'
+import { buildCatalog, buildRetirementCatalog } from './catalog.js'
 import { ROUTE_PREFIX, createResource, toNodeHandler } from './http.js'
 import { createOverrideRegistry, resolveCreatedRole } from './spawn.js'
 import { RoleConflictError, RoleStore } from './store.js'
 import { createHistory } from './history.js'
-import { createFamilyLibrary, mergeFamily } from './families.js'
+import { createFamilyLibrary, mergeFamily, PRESETS } from './families.js'
+import { createRetirement } from './retirement.js'
 
 /** Cordis plugin name. */
 export const name = 'skill-loom'
@@ -58,9 +59,10 @@ const PARAMETERS = {
     description: 'help | list | show | plan | create | set_name | set_description | set_persona | add_members | remove_members | link | unlink | reparent | duplicate | bind | unbind',
   },
   role: { type: 'string', description: 'Role UUID or display name.' },
+  expectedRevision: { type: 'number', description: 'Saved role revision from show or plan.draft; pass when committing a reviewed edit to reject stale requests.' },
   name: { type: 'string', description: 'Display name (create, set_name, duplicate). Any script, <= 64 chars.' },
   persona: { type: 'string', description: 'Persona prefix for set_persona / create.' },
-  description: { type: 'string', description: 'Short role description displayed in the UI (set_description, <= 160 chars).' },
+  description: { type: 'string', description: 'Short role description displayed in the UI (create/set_description, <= 160 chars; optional on create).' },
   add: { type: 'array', items: { type: 'string' }, description: 'Skill names to add (add_members, plan).' },
   remove: { type: 'array', items: { type: 'string' }, description: 'Skill names to remove (remove_members, plan).' },
   from: { type: 'string', description: 'Requiring skill (link, unlink, reparent).' },
@@ -103,7 +105,24 @@ function loadBundledSkill(file) {
 export function apply(ctx, config = {}) {
   const rolesDir = config.rolesDir ?? defaultRolesDir()
   const store = new RoleStore(rolesDir)
-  const families = createFamilyLibrary(new RoleStore(join(rolesDir, 'families')), store)
+  const familyStore = new RoleStore(join(rolesDir, 'families'))
+  const families = createFamilyLibrary(familyStore, store)
+  // DSH exposes invalidation to provider registrations, not snapshot callers.
+  // This empty provider supplies that public hook without contributing skills.
+  let invalidateSkillCatalog
+  ctx.skills.registerProvider?.(control => {
+    invalidateSkillCatalog = control.invalidate
+    return { name: 'skill-loom-retirement', list: async () => [], get: async () => undefined }
+  })
+  const retirement = createRetirement({ directory: rolesDir,
+    stores: [{ kind: 'role', store }, { kind: 'family', store: familyStore }], builtins: PRESETS,
+    catalog: caller => buildRetirementCatalog({
+      snapshot: options => ctx.skills.snapshot(options),
+      agents: ctx.agents.list(), caller,
+      cwdOf: scope => scope.session && ctx.workingDirectory.get(scope.session),
+      invalidate: invalidateSkillCatalog,
+    }),
+  })
   for (const entry of BUNDLED_SKILLS) {
     const skill = loadBundledSkill(fileURLToPath(new URL(entry.file, import.meta.url)))
     ctx.skills.register({
@@ -137,7 +156,7 @@ export function apply(ctx, config = {}) {
       const role = await store.read(id)
       if (role === undefined) return false
       checkRevision(role, expectedRevision)
-      if (!await store.remove(id)) return false
+      if (!await store.remove(id, { expectedRevision: role.revision })) return false
       history.forget(id)
       for (const [sessionId, generation] of generations) {
         if (generation.config.role.id === id) disposeSession(sessionId)
@@ -390,6 +409,7 @@ export function apply(ctx, config = {}) {
           cwd,
           agent,
           sessionId,
+          expectedRevision: args.expectedRevision,
           bindSession: async role => {
             if (sessionId === undefined) {
               throw new RoleGraphError('NO_SESSION', 'this tool call has no session to bind')
@@ -433,11 +453,23 @@ export function apply(ctx, config = {}) {
     render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
   }
   ctx.tools.register(defineTool({
-    name: 'role_family',
-    description: 'List, inspect, create, update, or apply reusable Skill Loom ability families.',
+    name: 'skill_retirement',
+    description: 'Inspect skill availability/references and propose graph cleanup. Retire only a verified missing skill with no saved references after user authorization; restore an existing retirement marker. Loom only; never deletes provider files.',
     parameters: {
-      action: { type: 'string', required: true, description: 'list | show | create | update | apply' },
-      family: { type: 'string', description: 'Ability family ID or unique display name.' },
+      action: { type: 'string', required: true, description: 'help | list | inspect | propose | retire | restore. First four are read-only.' },
+      name: { type: 'string', description: 'Exact observed skill name, shared across same-name providers/scopes.' },
+      revision: { type: 'string', description: 'Latest snapshot revision from list/inspect; required for retire/restore.' },
+      confirm: { type: 'boolean', description: 'True only after the user authorizes retirement or restoration of this exact skill.' },
+    },
+    output: graphToolsOutput,
+    execute: (input, { agent } = {}) => serialize(() => retirement.handle(input, { agent })),
+  }))
+  ctx.tools.register(defineTool({
+    name: 'role_family',
+    description: 'List, inspect, create, update, apply, or explicitly delete reusable Skill Loom ability families. For delete, first list/show the exact ID and revision, explain that only the template is removed (skill files and applied role graphs remain), and obtain explicit user confirmation. On stale revision show the latest record; never silently retry.',
+    parameters: {
+      action: { type: 'string', required: true, description: 'list | show | create | update | apply | delete' },
+      family: { type: 'string', description: 'Ability family ID or unique display name; delete accepts only the exact ID.' },
       name: { type: 'string', description: 'Ability family display name.' },
       description: { type: 'string', description: 'Short summary, at most 160 characters.' },
       members: { type: 'array', items: { type: 'string' }, description: 'Complete skill membership for a new or edited graph.' },
@@ -450,12 +482,24 @@ export function apply(ctx, config = {}) {
       }, description: 'Complete requires edges, each with a reason of at most 80 characters.' },
       role: { type: 'string', description: 'Destination role ID or display name for apply.' },
       target: { type: 'string', description: 'Optional skill in the destination role. Omit to attach at the role root.' },
-      revision: { type: 'number', description: 'Current family revision required for update.' },
+      revision: { type: 'number', description: 'Current family revision required for update; delete requires the caller-provided positive integer from list/show.' },
+      confirm: { type: 'boolean', description: 'For delete only: true after the user explicitly confirms removing this template. Does not delete skill files or graphs already applied to roles.' },
     },
     output: graphToolsOutput,
     execute(args) {
       return serialize(async () => {
         if (args.action === 'list') return { families: await families.list() }
+        if (args.action === 'delete') {
+          if (typeof args.family !== 'string' || (!validateRoleId(args.family).ok && !PRESETS.some(item => item.id === args.family))) {
+            throw new RoleGraphError('FAMILY_ID_REQUIRED', 'Delete requires an exact family ID from list/show, not a display name.')
+          }
+          if (args.confirm !== true) throw new RoleGraphError('FAMILY_CONFIRM', 'Explicit user confirmation (confirm=true) is required to delete this template.')
+          if (!Number.isSafeInteger(args.revision) || args.revision <= 0) {
+            throw new RoleGraphError('FAMILY_REVISION', 'Provide the current positive integer revision from list/show; stale requests must be reviewed again.')
+          }
+          const deleted = await families.change({ action: 'delete', id: args.family, expectedRevision: args.revision })
+          return { deleted, scope: 'family-template-only', preserved: ['skill files', 'graphs already applied to roles'] }
+        }
         const family = args.action === 'create' ? undefined : await familyFor(args.family)
         if (args.action === 'show') return { family }
         if (args.action === 'apply') {
@@ -561,6 +605,7 @@ export function apply(ctx, config = {}) {
     path: ROUTE_PREFIX,
     // A handler, not a resource: resource routes answer GET/HEAD only.
     handler: toNodeHandler(createResource({
+      retirement: { list: retirement.list, handle: input => serialize(() => retirement.handle(input)) },
       store: trackedStore,
       mutate: input => serialize(() => api.handle(input, { expectedRevision: input.expectedRevision, source: 'human' })),
       families: {
