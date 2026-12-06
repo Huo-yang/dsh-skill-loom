@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- 能力族预览和另存选择与角色画布保持同一节点大小；大图可以拖动到完整边界，不再自动缩小。
+- Keep preview and extraction nodes the same size as role nodes, and pan to the edges of oversized graphs without auto-scaling.
+
 - 点击角色画布上的技能时，在「技能 → 全部 / 已纳入」中将可匹配的条目滚动到可视区并高亮，保留当前页签与搜索。
 - Locate and highlight the matching skill row on canvas click in Skills → All or Included, without changing the right pane’s tab or search.
 

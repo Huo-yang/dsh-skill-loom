@@ -602,8 +602,7 @@ button.loom-role-summary:hover { background: var(--dsw-alias-bg-multi-select, rg
         'aria-label': t(role.name + ' 的依赖图', role.name + ' dependency graph'),
         // Without overflow: visible the root SVG clips to its viewBox, so a node
         // carried past the canvas edge simply disappears.
-        style: { display: 'block', margin: '0 auto', touchAction: 'none', overflow: 'visible',
-          ...(preview ? { maxWidth: '100%', height: 'auto' } : {}) },
+        style: { display: 'block', margin: '0 auto', touchAction: 'none', overflow: 'visible' },
         onPointerMove: moveLink,
         onPointerUp: endLink,
         onPointerCancel: () => setDrag(undefined),
@@ -1030,9 +1029,8 @@ button.loom-role-summary:hover { background: var(--dsw-alias-bg-multi-select, rg
       const [appsLoading, setAppsLoading] = useState(false)
       const zoneRef = useRef(undefined)
 
-      // Right-drag pans the canvas. Scroll offsets are used rather than a CSS
-      // transform so the browser keeps its scrollbars and wheel scrolling intact.
       const canvasRef = useRef(undefined)
+      const diagramRef = useRef(null)
       const panRef = useRef(undefined)
       const [panning, setPanning] = useState(false)
       const [rolePan, setRolePan] = useState({ x: 0, y: 0 })
@@ -1043,6 +1041,35 @@ button.loom-role-summary:hover { background: var(--dsw-alias-bg-multi-select, rg
         if (id !== previewId) setPreviewPan({ x: 0, y: 0 })
         setPreviewId(id)
       }
+
+      const clampPan = useCallback(({ x, y }) => {
+        const canvas = canvasRef.current
+        const diagram = diagramRef.current
+        if (!canvas || !diagram) return { x, y }
+        const clamp = (value, origin, size, viewport) => {
+          // Keep the usual drag room for a small graph. For a large graph,
+          // allow the far edge to reach the viewport without scaling the nodes.
+          const slack = viewport * 0.6
+          return Math.max(Math.min(-slack, viewport - origin - size),
+            Math.min(Math.max(slack, -origin), value))
+        }
+        return {
+          x: clamp(x, diagram.offsetLeft, diagram.offsetWidth, canvas.clientWidth),
+          y: clamp(y, diagram.offsetTop, diagram.offsetHeight, canvas.clientHeight),
+        }
+      }, [])
+      useLayoutEffect(() => {
+        // Rebound old offsets after resizing the window or swapping to a smaller graph.
+        const observer = new ResizeObserver(() => {
+          setPan(current => {
+            const next = clampPan(current)
+            return next.x === current.x && next.y === current.y ? current : next
+          })
+        })
+        if (canvasRef.current) observer.observe(canvasRef.current)
+        if (diagramRef.current) observer.observe(diagramRef.current)
+        return () => observer.disconnect()
+      }, [clampPan, setPan])
 
       const beginPan = event => {
         const element = canvasRef.current
@@ -1058,24 +1085,21 @@ button.loom-role-summary:hover { background: var(--dsw-alias-bg-multi-select, rg
         setPanning(true)
       }
       const startPan = event => {
-        // Middle drag only: browsers (and some trackpad drivers) claim the right
-        // button for their own gestures, so panning on right-drag collides.
-        if (event.button !== 1) return
+        // Editing keeps middle drag so the primary button can edit the graph.
+        // Preview/extraction can also pan with the primary button or touch;
+        // extraction nodes and overlay controls keep their own clicks.
+        const onCanvas = event.target === canvasRef.current || diagramRef.current?.contains(event.target)
+        if (event.button !== 1 && !(event.button === 0 && (previewFamily || extraction)
+          && onCanvas && !event.target.closest?.('.loom-graph-select-node'))) return
         beginPan(event)
       }
       const movePan = event => {
         const start = panRef.current
         if (start === undefined) return
-        const element = canvasRef.current
-        // Bound the pan to a fraction of the viewport: the graph can be pushed
-        // aside but never dragged out of reach.
-        const maxX = element === undefined ? 0 : element.clientWidth * 0.6
-        const maxY = element === undefined ? 0 : element.clientHeight * 0.6
-        const clamp = (value, max) => Math.max(-max, Math.min(max, value))
-        setPan({
-          x: clamp(start.px + (event.clientX - start.x), maxX),
-          y: clamp(start.py + (event.clientY - start.y), maxY),
-        })
+        setPan(clampPan({
+          x: start.px + (event.clientX - start.x),
+          y: start.py + (event.clientY - start.y),
+        }))
       }
       const endPan = event => {
         if (panRef.current === undefined) return
@@ -1732,7 +1756,7 @@ button.loom-role-summary:hover { background: var(--dsw-alias-bg-multi-select, rg
         ...styles.canvasFill,
         position: 'relative',
         inset: 'auto',
-        flex: '1 1 auto',
+        flex: compact ? '1 1 52%' : '1 1 0',
         minWidth: 0,
         minHeight: compact ? 160 : 0,
         paddingRight: 0,
@@ -1779,6 +1803,7 @@ button.loom-role-summary:hover { background: var(--dsw-alias-bg-multi-select, rg
           ref: canvasRef,
           style: {
             ...canvasStyle,
+            touchAction: previewFamily || extraction ? 'none' : undefined,
             cursor: panning ? 'grabbing' : 'default',
           },
           onPointerDown: startPan,
@@ -1803,11 +1828,11 @@ button.loom-role-summary:hover { background: var(--dsw-alias-bg-multi-select, rg
             apps, appsLoading, loadApps, launchInApp, folderOf,
           })),
           h('div', {
+            ref: diagramRef,
             style: {
               transform: `translate(${pan.x}px, ${pan.y}px)`,
-              width: previewFamily || extraction ? '100%' : 'fit-content',
-              padding: previewFamily || extraction ? '0 16px' : undefined,
-              boxSizing: 'border-box',
+              flex: '0 0 auto',
+              width: 'fit-content',
               margin: '0 auto',
             },
           }, [
