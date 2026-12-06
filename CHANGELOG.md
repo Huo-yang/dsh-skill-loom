@@ -1,6 +1,6 @@
 # 更新记录 / Changelog
 
-## Unreleased
+## 0.1.8
 
 - 能力族预览和另存选择与角色画布保持同一节点大小；大图可以拖动到完整边界，不再自动缩小。
 - Keep preview and extraction nodes the same size as role nodes, and pan to the edges of oversized graphs without auto-scaling.
