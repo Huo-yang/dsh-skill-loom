@@ -969,6 +969,7 @@ button.loom-role-summary:hover { background: var(--dsw-alias-bg-multi-select, rg
       const [roleGraphSaving, setRoleGraphSaving] = useState(false)
       const [detail, setDetail] = useState({ status: 'idle' })
       const [selectedSkill, setSelectedSkill] = useState(undefined)
+      const skillListRef = useRef(null)
       const [retirementTarget, setRetirementTarget] = useState(undefined)
       const [insertedFamily, setInsertedFamily] = useState(undefined)
       useEffect(() => {
@@ -1696,6 +1697,24 @@ button.loom-role-summary:hover { background: var(--dsw-alias-bg-multi-select, rg
       const filtered = !shownPlan || skillMembership === 'all' ? matches
         : matches.filter(skill => members.has(skill.name) === (skillMembership === 'included'))
 
+      const selectCanvasSkill = name => {
+        setSelectedSkill(name)
+        if (name === undefined || libraryTab !== 'skills' || skillMembership === 'excluded') return
+
+        // The filters and list do not change on selection. Locate the rendered
+        // row on every click, including a repeat click after manual scrolling.
+        const listEl = skillListRef.current
+        const row = listEl?.querySelector(`[data-skill-name="${CSS.escape(name)}"]`)
+        if (!row || !listEl.clientHeight) return
+
+        // Scroll only this list, not any containing page, and don't move focus.
+        const { top, bottom, height } = row.getBoundingClientRect()
+        const listTop = listEl.getBoundingClientRect().top + listEl.clientTop
+        const listBottom = listTop + listEl.clientHeight
+        if (top < listTop || height > listEl.clientHeight) listEl.scrollTop += top - listTop
+        else if (bottom > listBottom) listEl.scrollTop += bottom - listBottom
+      }
+
       // Two panes in both layouts; only the split direction differs. The wide page
       // puts the list beside the graph, the narrow one below it — no floating panel
       // means nothing has to be lifted above it while dragging.
@@ -1825,10 +1844,7 @@ button.loom-role-summary:hover { background: var(--dsw-alias-bg-multi-select, rg
                   role,
                   plan,
                   selected: selectedSkill,
-                  onSelect: name => {
-                    if (name !== undefined) setLibraryTab('skills')
-                    setSelectedSkill(name)
-                  },
+                  onSelect: selectCanvasSkill,
                   onOpenRoot: () => setRoleDetailsOpen(true),
                   onCreateEdge: linkRoleSkill,
                   libraryDrag: dragCard,
@@ -2095,7 +2111,7 @@ button.loom-role-summary:hover { background: var(--dsw-alias-bg-multi-select, rg
                   remove: item => setDeleteTarget({ kind: 'family', item }),
                   previewId, openPreview, loadFamilies, bindLibraryDrag, startExtraction, bindLibraryHover: libraryHover.bind,
                 })
-                : h('div', { key: 'list', style: styles.skillScroll, tabIndex: 0,
+                : h('div', { key: 'list', ref: skillListRef, style: styles.skillScroll, tabIndex: 0,
                   role: 'region', 'aria-label': t('技能列表', 'Skill list') }, filtered.length === 0
                   ? h('div', { className: 'loom-skill-empty', role: 'status' },
                     keywords.length ? t('没有符合搜索和筛选条件的技能', 'No skills match the search and filters')
@@ -2109,6 +2125,7 @@ button.loom-role-summary:hover { background: var(--dsw-alias-bg-multi-select, rg
                 return h('div', {
                   key: skill.name,
                   className: 'loom-card loom-skill-card',
+                  'data-skill-name': skill.name,
                   'data-selected': (familyDraft ? draftSelection : selectedSkill) === skill.name,
                   tabIndex: 0, role: 'button',
                   ...libraryHover.bind('skill', skill.name),

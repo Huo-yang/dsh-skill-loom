@@ -1,5 +1,10 @@
 # 更新记录 / Changelog
 
+## Unreleased
+
+- 点击角色画布上的技能时，在「技能 → 全部 / 已纳入」中将可匹配的条目滚动到可视区并高亮，保留当前页签与搜索。
+- Locate and highlight the matching skill row on canvas click in Skills → All or Included, without changing the right pane’s tab or search.
+
 ## 0.1.7
 
 - 修复本地技能文件删除后被 DSH 缓存条目误判为可用。必要时刷新目录，保留有效的同名候选，并在提交退役时重新验证。
