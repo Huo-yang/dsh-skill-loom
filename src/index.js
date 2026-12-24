@@ -7,7 +7,6 @@
  * Host contract used (verified against DSH 0.2.2-rc.5):
  *   ctx.skills.list({ cwd })            -> SkillSummary[] (global layer)
  *   ctx.skills.list({ cwd, scope })     -> that agent's layer
- *   ctx.skills.get(name, { scope })     -> full definition, including content
  *   agent.ctx.get('skills')             -> agent-scoped registry
  *   ctx.on('agent/created' | 'agent/disposed' | 'skills/change')
  *   ctx.tools.register(tool)
@@ -28,7 +27,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import { PERSONA_PREFIX_SECTION } from '@deepseek-ai/dsh-system-prompt'
 
 import { RoleGraphError, createRoleGraphApi } from './api.js'
-import { computeHealth, validateRoleId } from './graph.js'
+import { validateRoleId } from './graph.js'
 import { BindingStore, bindingsFileFor } from './bindings.js'
 import { restoreBoundRoles, sessionIdOf } from './lifecycle.js'
 import { installRole } from './runtime.js'
@@ -114,12 +113,20 @@ export function apply(ctx, config = {}) {
     invalidateSkillCatalog = control.invalidate
     return { name: 'skill-loom-retirement', list: async () => [], get: async () => undefined }
   })
+  const cwdOf = scope => scope.session && ctx.workingDirectory.get(scope.session)
+  const editorCatalog = cwd => buildCatalog({
+    list: options => ctx.skills.list(options),
+    agents: ctx.agents.list(),
+    base: cwd === undefined ? {} : { cwd },
+    cwdOf,
+    onError: error => logger?.warn?.(`skill-loom: a skill scope failed: ${String(error)}`),
+  })
   const retirement = createRetirement({ directory: rolesDir,
     stores: [{ kind: 'role', store }, { kind: 'family', store: familyStore }], builtins: PRESETS,
     catalog: caller => buildRetirementCatalog({
       snapshot: options => ctx.skills.snapshot(options),
       agents: ctx.agents.list(), caller,
-      cwdOf: scope => scope.session && ctx.workingDirectory.get(scope.session),
+      cwdOf,
       invalidate: invalidateSkillCatalog,
     }),
   })
@@ -182,6 +189,7 @@ export function apply(ctx, config = {}) {
   const overrides = createOverrideRegistry()
   const disposedAgents = new WeakSet()
   let registering = false
+  let catalogRevision = 0
   // Capture services once: after unload the context is inactive and even
   // ctx.logger may throw on access.
   const logger = ctx.logger
@@ -209,42 +217,30 @@ export function apply(ctx, config = {}) {
     return byName
   }
 
-  /** Full definitions (with content) for the skills a role will shadow. */
-  async function definitionsFor(agent, names) {
-    const definitions = new Map()
-    for (const skillName of names) {
-      try {
-        const definition = await ctx.skills.get(skillName, { scope: agent })
-        if (definition !== undefined) definitions.set(skillName, definition)
-      } catch {
-        // A skill that vanished between list and get is skipped; the next
-        // rebuild settles it.
-      }
-    }
-    return definitions
-  }
-
   /**
    * Prepare a role while the current one is still installed.
    */
-  async function prepare(agent, sessionId, role) {
+  async function prepare(agent, role, previous) {
     const cwd = await ctx.workingDirectory.ensure(agent)
-    const repo = await catalog(agent, cwd)
+    // Loom's own registration invalidates the host cache. A complete pre-bind
+    // view is still valid for this same agent until its workspace or skills change.
+    const revision = catalogRevision
+    let repo
+    let complete = false
+    if (previous?.scope === agent && previous.cwd === cwd && previous.revision === revision) {
+      repo = previous.repo
+      complete = true
+    } else if (typeof ctx.skills.snapshot === 'function') {
+      const global = await ctx.skills.snapshot({ cwd })
+      const scoped = await ctx.skills.snapshot({ scope: agent, cwd })
+      repo = new Map(global.skills.map(skill => [skill.name, skill]))
+      for (const skill of scoped.skills) if (!repo.has(skill.name)) repo.set(skill.name, skill)
+      complete = global.complete === true && scoped.complete === true
+    } else {
+      repo = await catalog(agent, cwd)
+    }
     const agentSkills = agent.ctx.get('skills') ?? ctx.skills
     const agentPrompt = agent.ctx.get('systemPrompt') ?? ctx.systemPrompt
-
-    // Everything the repository has but this role does not expose must be
-    // shadowed; the complement is computed here so the definition lookup only
-    // touches skills that will actually be hidden.
-    const runtime = new Set(computeHealth(role, repo).runtime)
-    const shadowNames = [...repo.keys()].filter(skillName => !runtime.has(skillName))
-    const definitions = await definitionsFor(agent, shadowNames)
-    const previous = generations.get(sessionId)?.config
-    for (const [skillName, definition] of definitions) {
-      if (definition.provider === 'skill-loom' && previous?.definitions.has(skillName)) {
-        definitions.set(skillName, previous.definitions.get(skillName))
-      }
-    }
 
     const wantsPersona = typeof role?.persona?.prefix === 'string' && role.persona.prefix !== ''
     const personaSection = agentPrompt?.getSectionOrder === undefined
@@ -267,9 +263,11 @@ export function apply(ctx, config = {}) {
       skills: agentSkills,
       systemPrompt: agentPrompt,
       scope: agent,
+      cwd,
+      revision: complete ? revision : undefined,
       role,
       repo,
-      definitions,
+      scopedProvider: agentSkills !== ctx.skills && typeof agentSkills.registerProvider === 'function',
       personaSection,
     }
   }
@@ -288,9 +286,9 @@ export function apply(ctx, config = {}) {
   }
 
   async function install(agent, sessionId, role, persist = false) {
-    const config = await prepare(agent, sessionId, role)
-    if (!active || disposedAgents.has(agent)) return undefined
     const previous = generations.get(sessionId)?.config
+    const config = await prepare(agent, role, previous)
+    if (!active || disposedAgents.has(agent)) return undefined
     let generation
     try {
       generation = activate(sessionId, config)
@@ -375,12 +373,7 @@ export function apply(ctx, config = {}) {
       // drop their anchors on save, so widen the union to every live agent.
       const byName = agent !== undefined
         ? await catalog(agent, cwd)
-        : await buildCatalog({
-            list: options => ctx.skills.list(options),
-            agents: ctx.agents.list(),
-            base: cwd === undefined ? {} : { cwd },
-            onError: error => logger?.warn?.(`skill-loom: a skill scope failed: ${String(error)}`),
-          })
+        : await editorCatalog(cwd)
       return [...byName.values()]
     },
     exists: path => {
@@ -623,11 +616,7 @@ export function apply(ctx, config = {}) {
       // Union of the global layer and every live agent scope: the editor must
       // not report a preset-mounted skill as missing just because no agent is
       // answering an HTTP request.
-      catalog: async () => buildCatalog({
-        list: options => ctx.skills.list(options),
-        agents: ctx.agents.list(),
-        onError: error => logger?.warn?.(`skill-loom: a skill scope failed: ${String(error)}`),
-      }),
+      catalog: () => editorCatalog(),
       exists: path => {
         try {
           return existsSync(path)
@@ -767,6 +756,8 @@ export function apply(ctx, config = {}) {
   })
 
   ctx.on('skills/change', () => {
-    if (!registering) rebuild.trigger()
+    if (registering) return
+    catalogRevision++
+    rebuild.trigger()
   })
 }

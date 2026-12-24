@@ -25,19 +25,22 @@ import { isAbsolute } from 'node:path'
  * @param {Iterable<object>} [deps.agents] - live agents whose scopes to include.
  * @param {object} [deps.agent] - the calling agent, if any.
  * @param {object} [deps.base] - extra lookup options, e.g. `{ cwd }`.
+ * @param {(scope: object) => string | undefined} [deps.cwdOf] - workspace of each live agent.
  * @param {(name: string) => void} [deps.onError] - scope failure observer.
  * @returns {Promise<Map<string, object>>} skills by name; the global layer wins.
  */
-export async function buildCatalog({ list, agents, agent, base = {}, onError }) {
+export async function buildCatalog({ list, agents, agent, base = {}, cwdOf, onError }) {
   const byName = new Map((await list(base)).map(skill => [skill.name, skill]))
 
-  const scopes = [...(agents ?? [])]
-  if (agent !== undefined) scopes.push(agent)
+  const scopes = new Set(agents)
+  if (agent !== undefined) scopes.add(agent)
 
   for (const scope of scopes) {
     let skills
     try {
-      skills = await list({ ...base, scope })
+      // DSH keys its snapshot cache by both scope and working directory.
+      const cwd = base.cwd ?? cwdOf?.(scope)
+      skills = await list(cwd === undefined ? { ...base, scope } : { ...base, cwd, scope })
     } catch (error) {
       // A shutting-down agent must not break the view.
       onError?.(error)
@@ -90,22 +93,29 @@ export async function buildRetirementCatalog({ snapshot, agents, caller, cwdOf, 
       try { result = await snapshot(view) }
       catch { complete = false; continue }
       if (result.complete !== true) complete = false
-      for (const skill of result.skills) {
-        evidence.push([skill.name, skill])
-        const shadow = skill.provider === 'skill-loom'
-          && skill.invocation?.modelInvocable === false && skill.invocation?.userInvocable === false
-        const absolute = typeof skill.path === 'string' && isAbsolute(skill.path)
-        // A URL/opaque provider or a runtime registration can supply its own
-        // body. Its optional path is not proof that the skill vanished.
-        const fileBacked = absolute && (shadow || skill.provider === 'filesystem'
-          || (skill.source !== 'runtime' && !['url', 'opaque'].includes(skill.resourceBase?.kind)))
-        if (fileBacked && !files.has(skill.path)) files.set(skill.path, skillFileStatus(skill.path))
-        const status = fileBacked ? await files.get(skill.path) : undefined
-        if (!shadow && (status === 'file' || (!fileBacked && skill.provider !== 'filesystem'))) {
-          if (!repo.has(skill.name)) repo.set(skill.name, skill)
-        } else {
-          uncertain.add(skill.name)
-          if (status === 'missing' && !shadow) stale = true
+      // Bound filesystem concurrency while preserving scope and winner order.
+      const batchSize = 16
+      for (let offset = 0; offset < result.skills.length; offset += batchSize) {
+        const batch = result.skills.slice(offset, offset + batchSize)
+        const checked = await Promise.all(batch.map(async skill => {
+          const shadow = skill.provider === 'skill-loom'
+            && skill.invocation?.modelInvocable === false && skill.invocation?.userInvocable === false
+          const absolute = typeof skill.path === 'string' && isAbsolute(skill.path)
+          // Providers with their own skill body need no filesystem evidence.
+          const fileBacked = absolute && (shadow || skill.provider === 'filesystem'
+            || (skill.source !== 'runtime' && !['url', 'opaque'].includes(skill.resourceBase?.kind)))
+          if (fileBacked && !files.has(skill.path)) files.set(skill.path, skillFileStatus(skill.path))
+          const status = fileBacked ? await files.get(skill.path) : undefined
+          return { skill, shadow, fileBacked, status }
+        }))
+        for (const { skill, shadow, fileBacked, status } of checked) {
+          evidence.push([skill.name, skill])
+          if (!shadow && (status === 'file' || (!fileBacked && skill.provider !== 'filesystem'))) {
+            if (!repo.has(skill.name)) repo.set(skill.name, skill)
+          } else {
+            uncertain.add(skill.name)
+            if (status === 'missing' && !shadow) stale = true
+          }
         }
       }
     }

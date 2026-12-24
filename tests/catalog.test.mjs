@@ -114,3 +114,19 @@ test('retirement fails closed for a remaining stale winner, a shadow, or an unst
   assert.equal(observed.repo.size, 0)
   assert.deepEqual([...observed.uncertain].sort(), ['shadow', 'stale', 'unreadable'])
 })
+
+test('a repeated agent uses one workspace-aware lookup, with explicit cwd taking priority', async () => {
+  const agent = {}
+  const lookups = []
+  const options = {
+    agents: [agent], agent,
+    cwdOf: () => '/workspace',
+    list: async view => { lookups.push(view); return [] },
+  }
+  await buildCatalog(options)
+  await buildCatalog({ ...options, base: { cwd: '/other' } })
+  assert.deepEqual(lookups, [
+    {}, { scope: agent, cwd: '/workspace' },
+    { cwd: '/other' }, { scope: agent, cwd: '/other' },
+  ])
+})

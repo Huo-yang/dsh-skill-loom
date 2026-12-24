@@ -147,3 +147,25 @@ test('one unregisterable skill does not abort the others', () => {
   assert.deepEqual([...registrations.keys()], ['c'])
   assert.deepEqual(generation.shadowed, ['c'])
 })
+test('a scoped provider publishes all exclusions together and releases them on dispose', async () => {
+  let provider
+  const skills = {
+    registerProvider(factory) {
+      assert.equal(provider, undefined)
+      provider = factory()
+      return () => { provider = undefined }
+    },
+  }
+  const generation = installRole({
+    skills, role: role(), scopedProvider: true,
+    repo: repo({ a: {}, b: { description: 'B', path: '/b/SKILL.md' }, c: {} }),
+  })
+  const entries = await provider.list()
+  assert.deepEqual(entries.map(entry => entry.name), ['b', 'c'])
+  const hidden = await provider.get(entries[0])
+  assert.equal(hidden.path, '/b/SKILL.md')
+  assert.equal(hidden.source, 'runtime')
+  assert.deepEqual(hidden.invocation, { modelInvocable: false, userInvocable: false })
+  generation.dispose()
+  assert.equal(provider, undefined)
+})

@@ -72,6 +72,46 @@ test('the list route returns roles and the skill catalog', async () => {
   assert.equal(body.skills[0].name, 'a')
 })
 
+test('role pickers and session lookups work without touching the skill catalog', async () => {
+  let scans = 0
+  const handler = createResource({
+    store: storeOf(role({ description: 'Review files' })),
+    catalog: async () => { scans++; throw new Error('Skills are offline') },
+    retirement: { list: async () => { scans++; throw new Error('Skills are offline') } },
+    sessions: { list: async () => [], getRole: async () => UUID_A, review: () => undefined },
+  })
+  const picker = await handler(get('/skill-loom/roles?view=picker'))
+  assert.equal(picker.status, 200)
+  assert.deepEqual(await picker.json(), {
+    roles: [{ id: UUID_A, name: '审阅', description: 'Review files', revision: 1 }],
+  })
+  const binding = await handler(get('/skill-loom/sessions?session=test'))
+  assert.deepEqual(await binding.json(), { roleId: UUID_A })
+  const review = await handler(get('/skill-loom/sessions/review?session=test'))
+  assert.deepEqual(await review.json(), { request: null })
+  assert.equal(scans, 0)
+})
+
+test('the editor list reads only the compact retirement inventory', async () => {
+  const inventory = []
+  const handler = createResource({
+    store: storeOf(role()),
+    catalog: async () => assert.fail('The editor already has the retirement inventory'),
+    retirement: { list: async (...args) => {
+      inventory.push(args)
+      return { skills: [{ name: 'a', availability: 'available' }, { name: 'b', retired: true }] }
+    } },
+  })
+  const response = await handler(get('/skill-loom/roles?view=editor'))
+  assert.equal(response.status, 200)
+  assert.deepEqual(await response.json(), {
+    writable: false,
+    roles: [{ id: UUID_A, name: '审阅', revision: 1 }],
+    skills: [{ name: 'a', availability: 'available' }, { name: 'b', retired: true }],
+  })
+  assert.deepEqual(inventory, [[undefined, { includeReferences: false }]])
+})
+
 test('the bare prefix is treated as the list route', async () => {
   const response = await resource()(get('/skill-loom'))
   assert.equal(response.status, 200)

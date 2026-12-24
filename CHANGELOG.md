@@ -1,5 +1,13 @@
 # 更新记录 / Changelog
 
+## 0.1.9
+
+- 新会话的角色列表跳过技能扫描。同一会话切换角色时复用有效的技能目录，并批量注册技能可见性覆盖。
+- Skip skill discovery when listing roles for a new session. Reuse valid catalogs when switching roles in the same session and register skill visibility overrides in bulk.
+
+- 编排页减少技能引用的重复计算，按可视区域渲染技能列表，降低大型技能库的加载与滚动开销。
+- Reduce repeated reference calculations and render the visible portion of the skill list in the editor to improve loading and scrolling with large libraries.
+
 ## 0.1.8
 
 - 能力族预览和另存选择与角色画布保持同一节点大小；大图可以拖动到完整边界，不再自动缩小。

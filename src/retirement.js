@@ -152,14 +152,15 @@ export function createRetirement({ directory, stores, builtins = [], catalog }) 
     }
     return 'missing'
   }
-  async function list(agent) {
+  async function list(agent, { includeReferences = true } = {}) {
     const { data, groups, revision } = await snapshot()
     const observation = await available(agent)
     const { repo } = observation
     return { revision, scope: 'Loom only; provider files and other applications are unchanged.', skills: await Promise.all([...known(data, groups, repo)].map(async ([name, skill]) => ({
       ...metadata(skill), name, retired: Object.hasOwn(data.retired, name),
       availability: await availability(name, skill, observation),
-      protected: protectedNames.has(name), references: references(groups, name),
+      protected: protectedNames.has(name),
+      ...(includeReferences ? { references: references(groups, name) } : {}),
     }))) }
   }
   async function handle(input = {}, { agent } = {}) {

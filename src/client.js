@@ -175,7 +175,8 @@ window.__ModuleLoader__.load({
 .loom-card { margin: 0 0 6px; border: 1px solid var(--dsw-alias-border-l2, rgba(127,127,127,.22));
   border-radius: var(--dsw-radius-md, 8px); background: var(--dsw-alias-bg-layer-2, transparent); }
 .loom-card:hover, .loom-card[data-selected="true"] { background: var(--dsw-alias-bg-multi-select, rgba(127,127,127,.12)); }
-.loom-skill-card { display: flex; align-items: center; gap: 8px; min-height: 34px; padding: 0 9px; cursor: grab; user-select: none; touch-action: none; }
+.loom-skill-card { display: flex; align-items: center; gap: 8px; min-height: 34px; padding: 0 9px; cursor: grab; user-select: none; touch-action: none;
+  box-sizing: border-box; height: 34px; white-space: nowrap; }
 .loom-card-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
 .loom-card-info { color: var(--dsw-alias-label-secondary, inherit); opacity: .8; font-size: 11px; }
 .loom-search { display: flex; align-items: center; gap: 7px; min-height: 32px; padding: 0 8px;
@@ -1110,7 +1111,7 @@ button.loom-role-summary:hover { background: var(--dsw-alias-bg-multi-select, rg
 
       const loadList = useCallback(async () => {
         try {
-          const response = await fetch(`${API}/roles`, { headers: { accept: 'application/json' } })
+          const response = await fetch(`${API}/roles?view=editor`, { headers: { accept: 'application/json' } })
           if (!response.ok) throw new Error(`HTTP ${response.status}`)
           const body = await response.json()
           setList({ status: 'ready', roles: (body.roles ?? []).sort(byDisplayName), skills: body.skills ?? [] })
@@ -1709,34 +1710,30 @@ button.loom-role-summary:hover { background: var(--dsw-alias-bg-multi-select, rg
       const showFamilySaved = familyDraft && !familyDraftDirty(familyDraft) && notice === FAMILY_SAVED
 
       const shownPlan = draftPlan ?? plan
-      const members = new Set(shownPlan?.members)
-      const catalogNames = new Set(list.skills.map(skill => skill.name))
-      const keywords = skillQuery.toLowerCase().trim().split(/\s+/).filter(Boolean)
-      const matches = [...list.skills, ...[...members].filter(name => !catalogNames.has(name)).map(name => ({ name }))]
-        .filter(skill => {
-          const text = (skill.name + '\n' + (skill.description ?? '')).toLowerCase()
-          return keywords.every(word => text.includes(word))
-        }).sort(byDisplayName)
-      const includedCount = matches.filter(skill => members.has(skill.name)).length
-      const filtered = !shownPlan || skillMembership === 'all' ? matches
-        : matches.filter(skill => members.has(skill.name) === (skillMembership === 'included'))
+      const members = useMemo(() => new Set(shownPlan?.members), [shownPlan?.members])
+      const red = useMemo(() => new Set(shownPlan?.red), [shownPlan?.red])
+      const gray = useMemo(() => new Set(shownPlan?.gray?.map(row => row.name)), [shownPlan?.gray])
+      const skillIndex = useMemo(() => {
+        const names = new Set(list.skills.map(skill => skill.name))
+        const missing = [...members].filter(name => !names.has(name)).map(name => ({ name }))
+        return [...list.skills, ...missing].sort(byDisplayName).map(skill => ({
+          skill, text: (skill.name + '\n' + (skill.description ?? '')).toLowerCase(),
+        }))
+      }, [list.skills, members])
+      const keywords = useMemo(() => skillQuery.toLowerCase().trim().split(/\s+/).filter(Boolean), [skillQuery])
+      const matches = useMemo(() => skillIndex.filter(({ text }) => keywords.every(word => text.includes(word)))
+        .map(({ skill }) => skill), [skillIndex, keywords])
+      const includedCount = useMemo(() => matches.filter(skill => members.has(skill.name)).length, [matches, members])
+      const filtered = useMemo(() => !shownPlan || skillMembership === 'all' ? matches
+        : matches.filter(skill => members.has(skill.name) === (skillMembership === 'included')),
+      [shownPlan, skillMembership, matches, members])
 
       const selectCanvasSkill = name => {
         setSelectedSkill(name)
         if (name === undefined || libraryTab !== 'skills' || skillMembership === 'excluded') return
 
-        // The filters and list do not change on selection. Locate the rendered
-        // row on every click, including a repeat click after manual scrolling.
-        const listEl = skillListRef.current
-        const row = listEl?.querySelector(`[data-skill-name="${CSS.escape(name)}"]`)
-        if (!row || !listEl.clientHeight) return
-
-        // Scroll only this list, not any containing page, and don't move focus.
-        const { top, bottom, height } = row.getBoundingClientRect()
-        const listTop = listEl.getBoundingClientRect().top + listEl.clientTop
-        const listBottom = listTop + listEl.clientHeight
-        if (top < listTop || height > listEl.clientHeight) listEl.scrollTop += top - listTop
-        else if (bottom > listBottom) listEl.scrollTop += bottom - listBottom
+        const index = filtered.findIndex(skill => skill.name === name)
+        if (index >= 0) skillListRef.current?.reveal(index)
       }
 
       // Two panes in both layouts; only the split direction differs. The wide page
@@ -2053,7 +2050,7 @@ button.loom-role-summary:hover { background: var(--dsw-alias-bg-multi-select, rg
                 ? h('div', { key: 'menu', id: 'loom-role-picker', className: 'loom-menu loom-menu--float loom-role-picker' }, [
                   ...list.roles.map(item => h(PickerRow, {
                     key: item.id, item, kind: 'role', current: item.id === selectedRole, pending,
-                    title: t(item.name + '（' + item.runtime.length + ' 可用 / ' + item.red.length + ' 缺失）', item.name + ' (' + item.runtime.length + ' available / ' + item.red.length + ' missing)'),
+                    title: item.name,
                     renameDraft, setRenameDraft,
                     choose: () => {
                       requestRoleSwitch(item)
@@ -2136,16 +2133,15 @@ button.loom-role-summary:hover { background: var(--dsw-alias-bg-multi-select, rg
                   remove: item => setDeleteTarget({ kind: 'family', item }),
                   previewId, openPreview, loadFamilies, bindLibraryDrag, startExtraction, bindLibraryHover: libraryHover.bind,
                 })
-                : h('div', { key: 'list', ref: skillListRef, style: styles.skillScroll, tabIndex: 0,
-                  role: 'region', 'aria-label': t('技能列表', 'Skill list') }, filtered.length === 0
-                  ? h('div', { className: 'loom-skill-empty', role: 'status' },
-                    keywords.length ? t('没有符合搜索和筛选条件的技能', 'No skills match the search and filters')
-                      : shownPlan && skillMembership === 'included' ? t('当前画布还没有纳入技能', 'No skills included on this canvas')
-                        : shownPlan && skillMembership === 'excluded' ? t('没有未纳入的技能', 'No excluded skills') : t('没有可用技能', 'No available skills'))
-                  : filtered.map(skill => {
+                : h(SkillList, {
+                  key: 'list', listRef: skillListRef, skills: filtered,
+                  emptyText: keywords.length ? t('没有符合搜索和筛选条件的技能', 'No skills match the search and filters')
+                    : shownPlan && skillMembership === 'included' ? t('当前画布还没有纳入技能', 'No skills included on this canvas')
+                      : shownPlan && skillMembership === 'excluded' ? t('没有未纳入的技能', 'No excluded skills') : t('没有可用技能', 'No available skills'),
+                }, skill => {
                 const member = members.has(skill.name)
-                const stateColor = (shownPlan?.red ?? []).includes(skill.name) || (!skill.retired && skill.availability === 'missing') ? COLORS.red
-                  : (shownPlan?.gray ?? []).some(row => row.name === skill.name) ? COLORS.gray
+                const stateColor = red.has(skill.name) || (!skill.retired && skill.availability === 'missing') ? COLORS.red
+                  : gray.has(skill.name) ? COLORS.gray
                     : member ? COLORS.runtime : COLORS.member
                 return h('div', {
                   key: skill.name,
@@ -2184,11 +2180,73 @@ button.loom-role-summary:hover { background: var(--dsw-alias-bg-multi-select, rg
                     key: 'm', className: 'loom-card-info loom-skill-state', 'data-member': member,
                   }, member ? t('已纳入', 'Included') : t('未纳入', 'Excluded')),
                 ])
-              })),
+              }),
             ]),
           ])
           : null)
     }
+    // A card occupies 34px plus a 6px gap. Keep the full scroll extent while
+    // mounting only the visible rows and a small buffer on either side.
+    const SKILL_ROW_HEIGHT = 40
+    const SKILL_BUFFER = 6
+    function SkillList({ listRef, skills, emptyText, children: renderCard }) {
+      const container = useRef(null)
+      const [viewport, setViewport] = useState({ first: 0, rows: 16 })
+      const [focused, setFocused] = useState(undefined)
+      const [captured, setCaptured] = useState(undefined)
+      const measure = useCallback(() => {
+        const element = container.current
+        if (!element) return
+        const first = Math.floor(element.scrollTop / SKILL_ROW_HEIGHT)
+        const rows = Math.ceil(element.clientHeight / SKILL_ROW_HEIGHT) + 1
+        setViewport(previous => previous.first === first && previous.rows === rows ? previous : { first, rows })
+      }, [])
+      useLayoutEffect(() => {
+        const observer = new ResizeObserver(measure)
+        observer.observe(container.current)
+        measure()
+        return () => observer.disconnect()
+      }, [measure])
+      useLayoutEffect(() => {
+        // Filtering can shrink the scroll range before a native scroll event.
+        measure()
+      }, [skills, measure])
+      React.useImperativeHandle(listRef, () => ({
+        reveal(index) {
+          const element = container.current
+          const top = index * SKILL_ROW_HEIGHT
+          const bottom = top + SKILL_ROW_HEIGHT - 6
+          if (top < element.scrollTop) element.scrollTop = top
+          else if (bottom > element.scrollTop + element.clientHeight) element.scrollTop = bottom - element.clientHeight
+          measure()
+        },
+      }), [measure])
+
+      const start = Math.max(0, viewport.first - SKILL_BUFFER)
+      const end = Math.min(skills.length, viewport.first + viewport.rows + SKILL_BUFFER)
+      const indices = []
+      for (let i = start; i < end; i++) indices.push(i)
+      // Retain a focused row or pointer-capture owner when the user scrolls away.
+      for (const index of [focused, captured]) {
+        if (index != null && index < skills.length && !indices.includes(index)) indices.push(index)
+      }
+      indices.sort((a, b) => a - b)
+      return h('div', {
+        ref: container, style: styles.skillScroll, tabIndex: 0, onScroll: measure,
+        role: 'region', 'aria-label': t('技能列表', 'Skill list'),
+      }, skills.length === 0
+        ? h('div', { className: 'loom-skill-empty', role: 'status' }, emptyText)
+        : h('div', { style: { height: skills.length * SKILL_ROW_HEIGHT, position: 'relative' } },
+          indices.map(index => h('div', {
+            key: skills[index].name,
+            style: { position: 'absolute', left: 0, right: 0, top: index * SKILL_ROW_HEIGHT },
+            onFocus: () => setFocused(index),
+            onBlur: () => setFocused(undefined),
+            onGotPointerCapture: () => setCaptured(index),
+            onLostPointerCapture: () => setCaptured(undefined),
+          }, renderCard(skills[index])))))
+    }
+
     function SkillRetirementDialog({ name, onClose, onChanged }) {
       const ref = useRef(null)
       const [snapshot, setSnapshot] = useState(undefined)
@@ -2826,7 +2884,7 @@ button.loom-role-summary:hover { background: var(--dsw-alias-bg-multi-select, rg
         setFailed(undefined)
         try {
           const [rolesBody, binding] = await Promise.all([
-            fetchJson(API + '/roles'),
+            fetchJson(API + '/roles?view=picker'),
             fetchJson(API + '/sessions?session=' + encodeURIComponent(sessionId)),
           ])
           if (controller.signal.aborted) return

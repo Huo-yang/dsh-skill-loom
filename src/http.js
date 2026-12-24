@@ -210,11 +210,6 @@ export function createResource({ store, catalog, exists, mutate, sessions, histo
         const role = decodeURIComponent(familyInsert[1])
         return await writeFamily(request, input => families.insert({ ...input, role }))
       }
-      const repo = await catalog().catch(error => {
-        if (retirement && (rest === '' || rest === 'roles')) return new Map()
-        throw error
-      })
-
       if (rest === '' || rest === 'roles') {
         if (method === 'POST') {
           if (typeof mutate !== 'function') return json({ error: 'read-only' }, 405)
@@ -232,13 +227,27 @@ export function createResource({ store, catalog, exists, mutate, sessions, histo
           })
           return json({ ok: true, role: outcome.result.role, plan: outcome.result.plan })
         }
-        const roles = await store.readAll()
+        const view = url.searchParams.get('view')
+        const writable = typeof mutate === 'function'
+        const readEntries = async () => (await store.readAll()).map(({ id, name, description, revision }) => ({
+          id, name, description, revision,
+        }))
+        if (view === 'picker') return json({ roles: await readEntries() })
+
+        const [roles, repo, inventory] = await Promise.all([
+          view === 'editor' ? readEntries() : store.readAll(),
+          view === 'editor' && retirement ? new Map() : catalog().catch(error => {
+            if (retirement) return new Map()
+            throw error
+          }),
+          retirement?.list(undefined, { includeReferences: false }),
+        ])
         return json({
           // Exposed so the page (and a smoke test) can tell a read-only host
           // from one that accepts writes.
-          writable: typeof mutate === 'function',
-          roles: roles.map(role => summarize(role, repo, exists)),
-          skills: (retirement ? (await retirement.list()).skills : [...repo.values()]).map(skill => ({
+          writable,
+          roles: view === 'editor' ? roles : roles.map(role => summarize(role, repo, exists)),
+          skills: (inventory?.skills ?? [...repo.values()]).map(skill => ({
             name: skill.name,
             description: skill.description,
             source: skill.source,
@@ -327,7 +336,7 @@ export function createResource({ store, catalog, exists, mutate, sessions, histo
         const revision = typeof body.value?.expectedRevision === 'number' ? body.value.expectedRevision : undefined
         const restored = direction === 'undo' ? await history.undo(id, revision) : await history.redo(id, revision)
         if (restored === undefined) return json({ error: 'no-history' }, 409)
-        const log = await store.readAll()
+        const [log, repo] = await Promise.all([store.readAll(), catalog()])
         const plan = planRole(restored, repo, { exists })
         return json({
           ok: true,
@@ -367,6 +376,7 @@ export function createResource({ store, catalog, exists, mutate, sessions, histo
         const id = decodeURIComponent(rest.slice('roles/'.length))
         const role = await store.read(id)
         if (role === undefined) return json({ error: 'role-not-found', id }, 404)
+        const repo = await catalog()
         const plan = planRole(role, repo, { exists })
         return json({
           role,

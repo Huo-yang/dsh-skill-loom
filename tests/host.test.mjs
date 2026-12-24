@@ -30,15 +30,21 @@ test('live edits refresh the bound agent and an unsuccessful bind preserves its 
   const packagedSkills = new Map()
   const skill = { name: 'review', description: 'Review documents' }
   let failPreparation = false
+  let workspace = rolesDir
   let rejectShadow = false
   const catalog = [skill]
   let catalogComplete = true
+  let snapshotCount = 0
+  let definitionReads = 0
   let refreshCatalog
   let refreshes = 0
   const skills = {
     list: () => catalog,
-    snapshot: () => ({ skills: catalog, complete: catalogComplete }),
-    get: () => skill,
+    snapshot() {
+      snapshotCount++
+      return { skills: catalog, complete: catalogComplete }
+    },
+    get() { definitionReads++; return skill },
     registerProvider(factory) {
       const provider = factory({ invalidate() { refreshes++; refreshCatalog?.() } })
       assert.equal(provider.name, 'skill-loom-retirement')
@@ -72,10 +78,10 @@ test('live edits refresh the bound agent and an unsuccessful bind preserves its 
     skills,
     systemPrompt,
     workingDirectory: {
-      get: () => rolesDir,
+      get: () => workspace,
       ensure: () => {
         if (failPreparation) throw new Error('working directory unavailable')
-        return rolesDir
+        return workspace
       },
     },
     agents: { list: () => [agent], get: () => agent },
@@ -96,6 +102,28 @@ test('live edits refresh the bound agent and an unsuccessful bind preserves its 
   await run({ action: 'set_persona', role: first.id, persona: 'updated' })
   assert.deepEqual([...sections], ['updated'])
   assert.deepEqual([...shadows], [])
+
+  await t.test('role changes reuse complete summaries and refresh after external skill changes', async () => {
+    const before = snapshotCount
+    await run({ action: 'bind', role: second.id })
+    assert.equal(definitionReads, 0)
+    assert.equal(snapshotCount, before)
+    assert.deepEqual([...shadows], ['review'])
+    events.get('skills/change')()
+    catalogComplete = false
+    await run({ action: 'bind', role: first.id })
+    assert.equal(snapshotCount, before + 2)
+    catalogComplete = true
+    await run({ action: 'bind', role: first.id })
+    assert.equal(snapshotCount, before + 4, 'retry incomplete observations')
+    workspace = join(rolesDir, 'another-workspace')
+    await run({ action: 'bind', role: first.id })
+    assert.equal(snapshotCount, before + 6, 'workspace changes require a fresh catalog')
+    workspace = rolesDir
+    await run({ action: 'bind', role: first.id })
+    assert.equal(snapshotCount, before + 8)
+    assert.deepEqual([...shadows], [])
+  })
 
   rejectShadow = true
   await assert.rejects(run({ action: 'bind', role: second.id }), /registry unavailable/)
